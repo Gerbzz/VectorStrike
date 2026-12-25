@@ -160,15 +160,15 @@ mod tests {
         }
         #[cfg(all(unix, not(target_os = "macos")))]
         {
-            assert!(roots.contains(&home.join(".var/app/ai.storyteller.vectorcraft")));
+            assert!(roots.contains(&home.join(".var/app/org.strike.vectorstrike")));
             assert!(roots.contains(&PathBuf::from("/usr/bin/vectorcraft")));
             assert!(roots.contains(&PathBuf::from("/usr/local/bin/vectorcraft")));
             assert!(roots.contains(&PathBuf::from("/opt/vectorcraft")));
         }
         #[cfg(target_os = "macos")]
         {
-            assert!(roots.contains(&home.join("Library/Preferences/ai.storyteller.vectorcraft.plist")));
-            assert!(roots.contains(&home.join("Library/Saved Application State/ai.storyteller.vectorcraft.savedState")));
+            assert!(roots.contains(&home.join("Library/Preferences/org.strike.vectorstrike.plist")));
+            assert!(roots.contains(&home.join("Library/Saved Application State/org.strike.vectorstrike.savedState")));
             assert!(roots.contains(&home.join("Applications/VectorCraft.app")));
             assert!(roots.contains(&PathBuf::from("/Applications/VectorCraft.app")));
         }

@@ -9,9 +9,6 @@ use egui::{Color32, ColorImage, Painter, Pos2, Rect, Vec2};
 
 const SIZE: usize = 128;
 
-/// The key a `Picture` stores the brand mark's texture under.
-pub(crate) const BRAND_KEY: u64 = 0x5653_4252_414e_4421;
-
 /// The store that holds the VectorStrike mark's scaled texture for each pixel size it is drawn at.
 const STRIKE_MARK_STORE: &str = "vectorstrike-brand-mark";
 

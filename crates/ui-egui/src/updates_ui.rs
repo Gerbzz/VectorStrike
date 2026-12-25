@@ -525,6 +525,7 @@ mod tests {
     fn hidden_window_passes_do_not_count_toward_the_startup_wait() {
         let mut app = VectorcraftApp::new(Session::new(), crate::Services::default());
         app.updates_rt = Runtime::for_identity(crate::os_window::LaunchIdentity::Stable);
+        app.updates_rt.allowed = true;
         app.set_startup_update_check(true);
         let ctx = crate::testing::ui_context();
         let pass = |work: &mut dyn FnMut(&egui::Context)| {
@@ -639,11 +640,11 @@ mod tests {
         assert!(signal.recv().is_err(), "a check asked for a release");
     }
 
-    /// A build that allows updates builds no updater until something uses it: passes with the
-    /// check at start off, and the exit hook, leave it unbuilt.
+    /// VectorStrike keeps upstream updates permanently disabled: neither a frame, the exit hook,
+    /// nor a request builds an updater.
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
-    fn the_updater_is_built_only_when_used() {
+    fn the_updater_is_never_built_in_vectorstrike() {
         let mut app = VectorcraftApp::new(Session::new(), crate::Services::default());
         app.updates_rt = Runtime::for_identity(crate::os_window::LaunchIdentity::Stable);
         assert!(app.updates_rt.updater.is_none(), "the runtime built an updater at once");
@@ -654,23 +655,23 @@ mod tests {
         }
         app.start_pending_update();
         assert!(app.updates_rt.updater.is_none(), "a pass or the exit hook built an updater");
-        assert!(app.updates_rt.updater().is_some(), "a use builds the updater");
+        assert!(app.updates_rt.updater().is_none(), "upstream updates stay disabled in VectorStrike");
     }
 
-    /// A nightly keeps no updater: its check points at ArtCraft Launcher, and no frame or exit
-    /// hook starts a check, a download or an install.
+    /// Upstream updates stay disabled for both stable and nightly identities: no frame or exit
+    /// hook starts a check, a download or an install, and a manual check opens the disabled notice.
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn a_nightly_never_checks_downloads_or_installs_an_update() {
         use crate::os_window::LaunchIdentity;
-        assert!(app_updates_allowed_for(LaunchIdentity::Stable));
+        assert!(!app_updates_allowed_for(LaunchIdentity::Stable));
         assert!(!app_updates_allowed_for(LaunchIdentity::NightlyV1));
         assert!(Runtime::for_identity(LaunchIdentity::NightlyV1).updater.is_none());
         assert!(Runtime::for_identity(LaunchIdentity::NightlyV1).updater().is_none());
-        assert!(Runtime::for_identity(LaunchIdentity::Stable).allowed);
+        assert!(!Runtime::for_identity(LaunchIdentity::Stable).allowed);
 
         let mut app = app_with_saved_object();
-        // A nightly's runtime has no updater at all, so not even the frame that gives the app its
+        // Neither identity keeps an updater, so not even the frame that gives the app its
         // dialog host may start a check (`dialogs()` is `None` before that frame runs).
         app.updates_rt = Runtime::for_identity(LaunchIdentity::NightlyV1);
         let ctx = crate::unsaved::ready_for_test(&mut app);
@@ -682,9 +683,9 @@ mod tests {
         app.start_pending_update();
         let opened = app.dialogs().expect("the dialog host").with(|h| h.open_dialogs().len());
         assert_eq!(opened, 0, "a nightly opens no update dialog on its own");
-        // Asked to check, it says who manages its updates instead of asking about a release.
+        // Asked to check, it says upstream updates are disabled instead of asking about a release.
         check(&mut app).unwrap();
-        assert!(app.dialogs().unwrap().with(|h| h.is_open::<HostedAlert>()), "the check names ArtCraft Launcher");
+        assert!(app.dialogs().unwrap().with(|h| h.is_open::<HostedAlert>()), "the check reports updates disabled");
     }
 
     #[test]
