@@ -34,9 +34,9 @@ pub(crate) fn log_dir() -> Option<PathBuf> {
     Some(prefs_dir::prefs_dir()?.join("logs"))
 }
 
-/// Runs without preferences (`VECTORCRAFT_NO_PREFS`, agents' test runs) neither read nor write them.
+/// Runs without preferences (`VECTORSTRIKE_NO_PREFS`, agents' test runs) neither read nor write them.
 pub(crate) fn prefs_enabled() -> bool {
-    std::env::var_os("VECTORCRAFT_NO_PREFS").is_none()
+    std::env::var_os("VECTORSTRIKE_NO_PREFS").is_none() && std::env::var_os("VECTORCRAFT_NO_PREFS").is_none()
 }
 
 /// The saved window placement (the framework's `window.json`) of a launch without a nightly
@@ -53,7 +53,7 @@ pub(crate) fn placement_store() -> Store {
 /// it, so `None` for any other folder (portable, `VECTORCRAFT_CONFIG_DIR`, even one naming the same
 /// path), whose placement was already kept in it, and when the two names are one folder (Linux).
 fn old_placement_file(dir: &Path, platform: Option<&Path>) -> Option<PathBuf> {
-    let old = dir.with_file_name("vectorcraft");
+    let old = dir.with_file_name("vectorstrike");
     (platform == Some(dir) && old != dir).then(|| old.join(PLACEMENT_FILE))
 }
 
@@ -124,7 +124,7 @@ impl Unsaved {
     pub(crate) fn new(report: &LoadReport) -> Self {
         let message = report.read_only.as_ref().map(|why| match why {
             ReadOnlyReason::NewerSchema { .. } => {
-                "A newer version of VectorCraft saved these preferences, so changes to them are not saved".to_string()
+                "A newer version of VectorStrike saved these preferences, so changes to them are not saved".to_string()
             }
             why => Self::because(&why.to_string()),
         });

@@ -2,8 +2,7 @@
 name = "vectorcraft-ui-egui"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
-description = "VectorCraft egui frontend (menus, panels, tools and canvas); swappable — nothing below depends on it"
+description = "VectorStrike egui frontend (menus, panels, tools and canvas); swappable — nothing below depends on it"
 
 [lints]
 workspace = true
@@ -172,10 +171,9 @@ brotli = { version = "9", default-features = false, features = ["std"] }
 # The files outside this crate that it embeds or its tests read, for CI's test selection.
 [package.metadata.craft]
 reads = [
+    "assets/branding/VectorStrike-128.rgba",
     "crates/engine/src/cmd/addons/cutting/banner.rs",
     "crates/plugins/tests/fixtures/desaturate.wasm",
-    "docs/brand/artcraft-mark-black.png",
-    "docs/brand/artcraft-mark.png",
     "docs/control-protocol.md",
     "docs/mcp.md",
     "packaging/macos/nightly-lib.sh",

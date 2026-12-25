@@ -23,9 +23,9 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 /// Files in the install folder that switch on portable mode (either one; contents are ignored).
-pub const PORTABLE_MARKERS: [&str; 2] = ["portable.txt", "VectorCraft.portable"];
+pub const PORTABLE_MARKERS: [&str; 2] = ["portable.txt", "VectorStrike.portable"];
 /// The settings folder created in the install folder in portable mode.
-pub const PORTABLE_DATA_DIR: &str = "VectorCraftData";
+pub const PORTABLE_DATA_DIR: &str = "VectorStrikeData";
 
 /// The profile root this process was launched with, if any: a nightly launch's private folder.
 static DATA_ROOT: OnceLock<PathBuf> = OnceLock::new();
@@ -66,12 +66,13 @@ fn prefs_dir_with(
     if let Some(root) = root {
         return (!legacy).then(|| root.to_path_buf());
     }
-    if let Some(root) = env("VECTORCRAFT_CONFIG_DIR") {
+    if let Some(root) = env("VECTORSTRIKE_CONFIG_DIR").or_else(|| env("VECTORCRAFT_CONFIG_DIR")) {
         // Never fall back to DrawCraft's real profile when the isolated file does not exist.
         return (!legacy && !root.is_empty()).then(|| PathBuf::from(root));
     }
     // A run without preferences reads and writes nothing, so it must not create the portable folder.
-    if env("VECTORCRAFT_NO_PREFS").is_none()
+    if env("VECTORSTRIKE_NO_PREFS").is_none()
+        && env("VECTORCRAFT_NO_PREFS").is_none()
         && let Some(dir) = portable()
     {
         // A portable copy is self-contained: DrawCraft's old profile is not read into it.
@@ -80,8 +81,8 @@ fn prefs_dir_with(
     platform_dir(os, legacy, &env)
 }
 
-/// The platform's settings folder of VectorCraft when [`prefs_dir`] selected it for this launch.
-/// `None` under a nightly profile, a `VECTORCRAFT_CONFIG_DIR` override or a portable copy, even when
+/// The platform's settings folder of VectorStrike when [`prefs_dir`] selected it for this launch.
+/// `None` under a nightly profile, a `VECTORSTRIKE_CONFIG_DIR` override or a portable copy, even when
 /// that folder is the platform's.
 // The desktop's window placement asks for it; `vectorcraft-cli` includes this file and never does.
 #[allow(dead_code)]
@@ -96,18 +97,18 @@ fn selected_platform_dir_with(
     portable: impl FnOnce() -> Option<PathBuf>,
     root: Option<&Path>,
 ) -> Option<PathBuf> {
-    if root.is_some() || env("VECTORCRAFT_CONFIG_DIR").is_some() {
+    if root.is_some() || env("VECTORSTRIKE_CONFIG_DIR").is_some() || env("VECTORCRAFT_CONFIG_DIR").is_some() {
         return None;
     }
-    if env("VECTORCRAFT_NO_PREFS").is_none() && portable().is_some() {
+    if env("VECTORSTRIKE_NO_PREFS").is_none() && env("VECTORCRAFT_NO_PREFS").is_none() && portable().is_some() {
         return None;
     }
     platform_dir(os, false, &env)
 }
 
-/// The platform's settings folder of VectorCraft, or of DrawCraft (`legacy`).
+/// The platform's settings folder of VectorStrike, or of DrawCraft (`legacy`).
 fn platform_dir(os: &str, legacy: bool, env: &impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
-    let (name, lower) = if legacy { ("DrawCraft", "drawcraft") } else { ("VectorCraft", "vectorcraft") };
+    let (name, lower) = if legacy { ("DrawCraft", "drawcraft") } else { ("VectorStrike", "vectorstrike") };
     match os {
         "macos" => env("HOME").map(|p| PathBuf::from(p).join("Library/Application Support").join(name)),
         "windows" => env("APPDATA").map(|p| PathBuf::from(p).join(name)),
@@ -297,29 +298,29 @@ mod tests {
 
     #[test]
     fn only_a_launch_that_selected_the_platform_folder_reports_it() {
-        let platform = "/user/Library/Application Support/VectorCraft";
+        let platform = "/user/Library/Application Support/VectorStrike";
         assert_eq!(selected_platform_dir_with("macos", environment, installed, None), Some(platform.into()));
         // An override that names the platform's own folder is still an override.
-        let env = |key: &str| if key == "VECTORCRAFT_CONFIG_DIR" { Some(platform.into()) } else { environment(key) };
+        let env = |key: &str| if key == "VECTORSTRIKE_CONFIG_DIR" { Some(platform.into()) } else { environment(key) };
         assert_eq!(selected_platform_dir_with("macos", env, installed, None), None);
-        let portable = || Some(PathBuf::from("/usb/VectorCraft/VectorCraftData"));
+        let portable = || Some(PathBuf::from("/usb/VectorStrike/VectorStrikeData"));
         assert_eq!(selected_platform_dir_with("macos", environment, portable, None), None);
         assert_eq!(selected_platform_dir_with("macos", environment, installed, Some(Path::new(platform))), None);
     }
 
     #[test]
     fn empty_override_does_not_fall_back_to_user_files() {
-        let env = |key: &str| if key == "VECTORCRAFT_CONFIG_DIR" { Some(OsString::new()) } else { environment(key) };
+        let env = |key: &str| if key == "VECTORSTRIKE_CONFIG_DIR" { Some(OsString::new()) } else { environment(key) };
         assert_eq!(prefs_dir_with("macos", false, env, installed, None), None);
         assert_eq!(prefs_dir_with("macos", true, env, installed, None), None);
     }
 
     #[test]
     fn unset_override_keeps_platform_paths_and_legacy_migration() {
-        assert_eq!(prefs_dir_with("macos", false, environment, installed, None), Some("/user/Library/Application Support/VectorCraft".into()));
+        assert_eq!(prefs_dir_with("macos", false, environment, installed, None), Some("/user/Library/Application Support/VectorStrike".into()));
         assert_eq!(prefs_dir_with("macos", true, environment, installed, None), Some("/user/Library/Application Support/DrawCraft".into()));
-        assert_eq!(prefs_dir_with("windows", false, environment, installed, None), Some("/roaming/VectorCraft".into()));
-        assert_eq!(prefs_dir_with("linux", false, environment, installed, None), Some("/xdg-config/vectorcraft".into()));
+        assert_eq!(prefs_dir_with("windows", false, environment, installed, None), Some("/roaming/VectorStrike".into()));
+        assert_eq!(prefs_dir_with("linux", false, environment, installed, None), Some("/xdg-config/vectorstrike".into()));
         assert_eq!(
             prefs_dir_with("linux", true, |key| if key == "HOME" { environment(key) } else { None }, installed, None),
             Some("/user/.config/drawcraft".into())
@@ -346,9 +347,9 @@ mod tests {
 
     #[test]
     fn a_run_without_preferences_never_looks_for_the_portable_folder() {
-        let env = |key: &str| if key == "VECTORCRAFT_NO_PREFS" { Some("1".into()) } else { environment(key) };
-        let portable = || -> Option<PathBuf> { panic!("the portable folder is not looked for under VECTORCRAFT_NO_PREFS") };
-        assert_eq!(prefs_dir_with("windows", false, env, portable, None), Some("/roaming/VectorCraft".into()));
+        let env = |key: &str| if key == "VECTORSTRIKE_NO_PREFS" { Some("1".into()) } else { environment(key) };
+        let portable = || -> Option<PathBuf> { panic!("the portable folder is not looked for under VECTORSTRIKE_NO_PREFS") };
+        assert_eq!(prefs_dir_with("windows", false, env, portable, None), Some("/roaming/VectorStrike".into()));
         assert_eq!(prefs_dir_with("windows", true, env, portable, None), Some("/roaming/DrawCraft".into()));
     }
 

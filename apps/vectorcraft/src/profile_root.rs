@@ -9,9 +9,9 @@ use craft_nightly::AppProfileSpec;
 
 use crate::prefs_dir::profile::{PORTABLE_DATA_DIR, PORTABLE_MARKERS};
 
-const STABLE_DIR_NAMES: [&str; 2] = ["VectorCraft", "vectorcraft"];
+const STABLE_DIR_NAMES: [&str; 2] = ["VectorStrike", "vectorstrike"];
 
-const FORBIDDEN_ENV_VARS: [&str; 2] = ["VECTORCRAFT_CONFIG_DIR", "VECTORCRAFT_NO_PREFS"];
+const FORBIDDEN_ENV_VARS: [&str; 2] = ["VECTORSTRIKE_CONFIG_DIR", "VECTORSTRIKE_NO_PREFS"];
 
 const PROFILE_FOLDERS: [&str; 18] = [
     "Data Recovery",
@@ -128,11 +128,11 @@ mod tests {
     #[test]
     fn spec_preserves_vectorcraft_invariants() {
         let spec = app_profile_spec();
-        assert_eq!(spec.app_id, "vectorcraft");
-        assert_eq!(spec.display_name, "VectorCraft");
+        assert_eq!(spec.app_id, "vectorstrike");
+        assert_eq!(spec.display_name, "VectorStrike");
         assert_eq!(spec.stable_dir_names, &STABLE_DIR_NAMES);
-        assert_eq!(spec.stable_package_id, "ai.storyteller.vectorcraft");
-        assert_eq!(spec.nightly_package_id, "ai.storyteller.vectorcraft.nightly");
+        assert_eq!(spec.stable_package_id, "org.strike.vectorstrike");
+        assert_eq!(spec.nightly_package_id, "org.strike.vectorstrike.nightly");
         assert_eq!(spec.profile_root_env, None);
         assert_eq!(spec.forbidden_env_vars, &FORBIDDEN_ENV_VARS);
         assert_eq!(spec.portable_markers, &PORTABLE_MARKERS);

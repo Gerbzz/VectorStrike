@@ -2,9 +2,12 @@
 name = "vectorcraft"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
 publish = false
-default-run = "vectorcraft"
+default-run = "vectorstrike"
+
+[[bin]]
+name = "vectorstrike"
+path = "src/main.rs"
 
 [lints]
 workspace = true

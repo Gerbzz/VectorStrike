@@ -165,9 +165,7 @@ impl App {
         #[cfg(not(feature = "wgpu"))]
         let started_up = true;
         file_access::unconfined(|| save_at_exit(&self.ctx, started_up, &self.app, &self.settings, &mut self.unsaved));
-        // A ready update installs once the process has exited. The macOS exit below skips
-        // dropping the app, so the helper is started here.
-        self.app.start_pending_update();
+        // Upstream self-update helper is disabled in VectorStrike.
         // Every quit reaches this hook, including a macOS Cmd+Q, which ends the process inside
         // AppKit's terminate before `run_native` returns: the nightly session record is finished
         // here, and the return path after the event loop is then a no-op.
@@ -225,9 +223,9 @@ impl App {
             // eframe can't give a window a new device: the user saves and starts again.
             self.graphics_lost = self.app.graphics_lost(&why);
             self.app.status(if self.graphics_lost {
-                "The graphics device was lost: unsaved changes are kept for Data Recovery. Save your documents and restart VectorCraft"
+                "The graphics device was lost: unsaved changes are kept for Data Recovery. Save your documents and restart VectorStrike"
             } else {
-                "The graphics device was lost: save your documents and restart VectorCraft"
+                "The graphics device was lost: save your documents and restart VectorStrike"
             });
         }
         if self.graphics_lost && ctx.input(|i| i.viewport().close_requested()) {

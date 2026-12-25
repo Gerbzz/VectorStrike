@@ -1,11 +1,16 @@
+Upstream VectorCraft notice retained for original source
+
 VectorCraft
 Copyright (c) 2026 ArtCraft Team and the VectorCraft contributors.
 Licensed under the MIT License or the Apache License, Version 2.0, at your option
 (LICENSE-MIT, LICENSE-APACHE).
 
-The ArtCraft name, wordmark and logos in docs/brand/ are trademarks of the ArtCraft Team. They are
-not open source and are not covered by the license above; their terms are in
-docs/brand/LICENSE-brand.txt.
+The statements above identify original upstream VectorCraft code. They do not state a first-party
+license grant for later VectorStrike modifications or approved VectorStrike / PWDS branding assets.
+The ArtCraft trademark artwork (docs/brand/) and donor dragon app icon (assets/app-icon/) are not
+included in this source checkout. Modified first-party manifests omit package-level license
+metadata (see SOURCE_SCOPE.md and STRIKE_PROVENANCE.md); their original upstream portions remain
+covered by their donor grants.
 
 Third-party material
 

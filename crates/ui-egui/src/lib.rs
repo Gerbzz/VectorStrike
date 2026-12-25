@@ -6,14 +6,11 @@
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
 
-/// VectorCraft as craft-update knows it, with its 128 px icon and accent colour: the update
-/// prompt shows both, and an AppImage's menu entry gets the icon.
+/// Update metadata kept only for upstream crate compatibility; automatic upstream updates are
+/// disabled in VectorStrike (`updates_ui`).
 #[cfg(not(target_arch = "wasm32"))]
-pub const UPDATE_APP: craft::update::app::App = craft::update::app::App {
-    icon_png: Some(include_bytes!("../../../assets/app-icon/hicolor/128x128/apps/ai.storyteller.vectorcraft.png")),
-    accent: Some([0xe8, 0x57, 0x3f]),
-    ..craft::update::suite::VECTORCRAFT
-};
+pub const UPDATE_APP: craft::update::app::App =
+    craft::update::app::App { icon_png: None, accent: Some([0xe8, 0x57, 0x3f]), ..craft::update::suite::VECTORCRAFT };
 
 /// Translate a UI string literal into the language the UI is drawn in (see [`i18n`]).
 #[macro_export]
@@ -42,7 +39,7 @@ pub mod apple_events;
 pub mod artcraft_account;
 pub mod autosave;
 pub mod background;
-mod brand;
+pub mod brand;
 pub mod canvas;
 mod caught;
 pub mod chrome;

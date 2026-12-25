@@ -210,15 +210,9 @@ fn home_monitor(window: &winit::window::Window, monitors: &[craft::behavior::Mon
     monitors.iter().position(|monitor| monitor.pos_px == [corner.x, corner.y])
 }
 
-/// The window, Dock, taskbar and app-switcher icon (`assets/app-icon/`, see its README). macOS gets
-/// the version with Apple's transparent margin; elsewhere the full-bleed tile. The app ID matches
-/// `packaging/linux/ai.storyteller.vectorcraft.desktop` so Wayland docks find the launcher icon.
+/// The window, Dock, taskbar and app-switcher icon (approved VectorStrike artwork).
 fn app_icon() -> egui::IconData {
-    #[cfg(target_os = "macos")]
-    let png: &[u8] = include_bytes!("../../../assets/app-icon/vectorcraft-macos-512.png");
-    #[cfg(not(target_os = "macos"))]
-    let png: &[u8] = include_bytes!("../../../assets/app-icon/hicolor/256x256/apps/ai.storyteller.vectorcraft.png");
-    eframe::icon_data::from_png_bytes(png).unwrap_or_default()
+    egui::IconData { rgba: vectorcraft_ui_egui::brand::icon_rgba(), width: 128, height: 128 }
 }
 
 /// Windows shows a window's big icon (`ICON_BIG`) in the taskbar and Alt+Tab; eframe sets only the
@@ -343,36 +337,36 @@ struct App {
     metal_layers: bool,
 }
 
-/// `vectorcraft --help`. Headless work (convert, run, MCP) is `vectorcraft-cli`'s.
+/// `vectorstrike --help`. Headless work (convert, run, MCP) is `vectorcraft-cli`'s.
 const USAGE: &str = "\
-Usage: vectorcraft [options] [files…]
+Usage: vectorstrike [options] [files…]
 
-Opens the VectorCraft desktop app with the given files.
+Opens the VectorStrike desktop app with the given files.
 
 Options:
   --control <port>               Start the localhost JSON-lines control server on <port>
-                                 (or VECTORCRAFT_CONTROL_PORT)
+                                 (or VECTORSTRIKE_CONTROL_PORT)
   --control-token <token>        The token control connections send first
-                                 (or VECTORCRAFT_CONTROL_TOKEN)
+                                 (or VECTORSTRIKE_CONTROL_TOKEN)
   --control-token-file <file>    Read that token from <file>
-                                 (or VECTORCRAFT_CONTROL_TOKEN_FILE)
+                                 (or VECTORSTRIKE_CONTROL_TOKEN_FILE)
   --automation-read-root <dir>   Confine the files control requests read to <dir>
                                  (may be given more than once)
   --automation-write-root <dir>  Confine the files control requests write to <dir>
                                  (may be given more than once)
   --in-window-menus              Keep the menus inside the window on macOS
-                                 (or VECTORCRAFT_IN_WINDOW_MENUS=1)
-  --new-instance                 Open the files in a new window even when VectorCraft
+                                 (or VECTORSTRIKE_IN_WINDOW_MENUS=1)
+  --new-instance                 Open the files in a new window even when VectorStrike
                                  already runs (Windows and Linux)
   --safe-mode                    Start without plug-ins: none loads or runs until
-                                 VectorCraft starts normally (Help › Safe Mode); the
+                                 VectorStrike starts normally (Help › Safe Mode); the
                                  files open in a new window, as with --new-instance
   --present-mode <mode>          How frames reach the display: fifo (vsync),
                                  autovsync (the default; relaxed vsync where the
                                  driver offers it) or novsync
-                                 (or VECTORCRAFT_PRESENT_MODE)
+                                 (or VECTORSTRIKE_PRESENT_MODE)
   --frame-latency <frames>       Frames the display may queue, 1 to 3 (the default
-                                 is 1) (or VECTORCRAFT_FRAME_LATENCY); with either
+                                 is 1) (or VECTORSTRIKE_FRAME_LATENCY); with either
                                  one set, the files open in a new window, as with
                                  --new-instance
   --version                     Print the version and exit
@@ -435,7 +429,9 @@ fn read_command_line(
     let mut args = TextArgs { args, not_unicode: None };
     let mut files = Vec::new();
     let mut not_unicode = Vec::new();
-    let mut in_window_menus = std::env::var_os("VECTORCRAFT_IN_WINDOW_MENUS").is_some_and(|v| !v.is_empty() && v != "0");
+    let mut in_window_menus = std::env::var_os("VECTORSTRIKE_IN_WINDOW_MENUS")
+        .or_else(|| std::env::var_os("VECTORCRAFT_IN_WINDOW_MENUS"))
+        .is_some_and(|v| !v.is_empty() && v != "0");
     let mut new_instance = false;
     let mut safe_mode = false;
     let mut unknown = None;
@@ -487,9 +483,9 @@ fn read_command_line(
             "--version" => {
                 // A nightly says what it is, like the early answer; a stable build's line is unchanged.
                 let line = match build_flavor::COMPILED {
-                    build_flavor::BuildFlavor::Stable => format!("vectorcraft {}\n", vectorcraft_ui_egui::os_window::version()),
+                    build_flavor::BuildFlavor::Stable => format!("vectorstrike {}\n", vectorcraft_ui_egui::os_window::version()),
                     build_flavor::BuildFlavor::NightlyV1 => {
-                        format!("VectorCraft {}\n", build_flavor::version(build_flavor::COMPILED, vectorcraft_ui_egui::os_window::version()))
+                        format!("VectorStrike {}\n", build_flavor::version(build_flavor::COMPILED, vectorcraft_ui_egui::os_window::version()))
                     }
                 };
                 let _ = std::io::Write::write_all(&mut std::io::stdout(), line.as_bytes());
@@ -685,7 +681,7 @@ fn agents_link(ctx: &egui::Context, control_port: Option<u16>, launched: Option<
         agent_settings::write_settings(&save_dir, settings, connect_agents)
             .map_err(|e| format!("couldn't save the agent settings in {}: {e}", save_dir.display()))
     });
-    let version = format!("VectorCraft {}", env!("VECTORCRAFT_BUILT_VERSION"));
+    let version = format!("VectorStrike {}", env!("VECTORCRAFT_BUILT_VERSION"));
     // Settings and consent from one read of the file, read again whenever another window saves, so
     // a revoke there stops this window's link too.
     let ((settings, connect_agents), reload) = agent_settings::read_and_follow(&dir);
@@ -703,12 +699,15 @@ type ControlChannel = (Option<u16>, Option<(String, String)>);
 /// file is read and nothing listens.
 fn control_channel(control: &automation_args::ControlArg, nightly: bool) -> Result<ControlChannel, String> {
     if nightly {
-        if control.options().port.is_some() || std::env::var_os("VECTORCRAFT_CONTROL_PORT").is_some() {
-            eprintln!("vectorcraft: the control channel is off in a nightly build");
+        if control.options().port.is_some()
+            || std::env::var_os("VECTORSTRIKE_CONTROL_PORT").is_some()
+            || std::env::var_os("VECTORCRAFT_CONTROL_PORT").is_some()
+        {
+            eprintln!("vectorstrike: the control channel is off in a nightly build");
         }
         return Ok((None, None));
     }
-    let options = ControlOptions::resolve(control.options(), &EnvNames::for_app("VECTORCRAFT")).map_err(|e| e.to_string())?;
+    let options = ControlOptions::resolve(control.options(), &EnvNames::for_app("VECTORSTRIKE")).map_err(|e| e.to_string())?;
     let port = options.port;
     // Read before the window opens: a token file that can't be read keeps the app from starting
     // rather than leaving the channel open without one.
@@ -734,22 +733,15 @@ fn previous_nightly_session_was_unclean(nightly: bool) -> bool {
 
 /// The first log lines: the version and channel, then a nightly's profile root.
 fn log_startup(nightly: bool) {
-    log::info!("VectorCraft {} ({})", vectorcraft_ui_egui::os_window::version(), channel_name());
+    log::info!("VectorStrike {} ({})", vectorcraft_ui_egui::os_window::version(), channel_name());
     if nightly {
         log::info!("nightly profile: {}", nightly_root().map(|root| root.display().to_string()).unwrap_or_default());
     }
 }
 
-/// Windows: the update helper is a copy of this program started with `--finish-update`. Nightly is
-/// updated by the Launcher, so it never starts one (`build_flavor` keeps its updater off).
+/// Upstream ArtCraft self-update helper is disabled in VectorStrike.
 #[cfg(windows)]
-fn finish_pending_update(nightly: bool) {
-    if !nightly
-        && let Some(result) = craft::update::self_update::finish(&vectorcraft_ui_egui::UPDATE_APP, &std::env::args_os().skip(1).collect::<Vec<_>>())
-    {
-        std::process::exit(i32::from(result.is_err()));
-    }
-}
+fn finish_pending_update(_nightly: bool) {}
 
 /// macOS: queues the files an earlier start was asked to open before it started this one on
 /// another renderer. Returns the error when they could not be read, for the window to report.
@@ -788,9 +780,13 @@ fn main() -> std::process::ExitCode {
     // Validate roots before logging, font scans, preferences or the window: a missing value
     // must not clear an environment root and start the control channel without confinement.
     let mut control = automation_args::ControlArg::default();
-    let root_env = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
-    let mut roots_args =
-        automation_args::AutomationArgs::new(root_env("VECTORCRAFT_AUTOMATION_READ_ROOT"), root_env("VECTORCRAFT_AUTOMATION_WRITE_ROOT"));
+    let root_env = |primary: &str, fallback: &str| {
+        std::env::var_os(primary).or_else(|| std::env::var_os(fallback)).filter(|v| !v.is_empty()).map(std::path::PathBuf::from)
+    };
+    let mut roots_args = automation_args::AutomationArgs::new(
+        root_env("VECTORSTRIKE_AUTOMATION_READ_ROOT", "VECTORCRAFT_AUTOMATION_READ_ROOT"),
+        root_env("VECTORSTRIKE_AUTOMATION_WRITE_ROOT", "VECTORCRAFT_AUTOMATION_WRITE_ROOT"),
+    );
     let mut presentation = presentation::Overrides::default();
     // A nightly's profile tokens were consumed by `prepare_launch`; a stable launch's arguments
     // come back unchanged. Read as `OsString`: `std::env::args` panics on a name that is not
@@ -849,7 +845,7 @@ fn main() -> std::process::ExitCode {
     if let Some(logger) = logger {
         match log_dir().filter(|_| prefs_enabled()) {
             Some(dir) => match logging::attach(logger, &dir) {
-                Ok(path) => log::info!("VectorCraft {}, log file {}", vectorcraft_ui_egui::os_window::version(), path.display()),
+                Ok(path) => log::info!("VectorStrike {}, log file {}", vectorcraft_ui_egui::os_window::version(), path.display()),
                 // Standard error only by now (`attach_dir` gave up on the file); unlike `eprintln!`, never panics.
                 Err(e) => log::warn!("no log file: {e}"),
             },
@@ -950,7 +946,7 @@ fn main() -> std::process::ExitCode {
         cfg!(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")),
         engine_pref,
         |key| std::env::var(key).ok(),
-        |pref| decide_for(Prefix::new("VECTORCRAFT"), shell_info.backend, pref),
+        |pref| decide_for(Prefix::new("VECTORSTRIKE"), shell_info.backend, pref),
     );
     let titlebar_from_env = decision.overridden.is_some();
     let custom_titlebar = matches!(decision.frame, craft::window::policy::Frame::Integrated(_));
@@ -1171,9 +1167,8 @@ fn main() -> std::process::ExitCode {
                 let wayland_pen = wayland_reader.map(|reader| reader.start(ctx));
                 app.host = Arc::new(host);
                 app.adopt_context(&cc.egui_ctx);
-                // A nightly is updated by the Launcher: it never checks for a stable release, which
-                // would install this program's own updater over the nightly build.
-                app.set_startup_update_check(!nightly);
+                // Upstream auto-updates are permanently disabled in VectorStrike.
+                app.disable_updates();
                 safe_mode::after_start(&mut app, stopped);
                 // Loads started later (a preference change, the end of Safe Mode) are waited for,
                 // after the launch's own.
@@ -1207,7 +1202,7 @@ fn main() -> std::process::ExitCode {
                 }
                 // Data Recovery copies live next to the preferences too (none for runs without
                 // preferences, such as agents' test runs, unless the recoveryFolder preference is set).
-                if std::env::var_os("VECTORCRAFT_NO_PREFS").is_none() {
+                if prefs_enabled() {
                     app.session.recovery.set_default_folder(folder("Data Recovery"));
                 }
                 let graphics_loss = GraphicsLoss::default();
@@ -1443,7 +1438,7 @@ fn main() -> std::process::ExitCode {
     match outcome {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
-            log::error!("VectorCraft stopped: {e}");
+            log::error!("VectorStrike stopped: {e}");
             std::process::ExitCode::FAILURE
         }
     }

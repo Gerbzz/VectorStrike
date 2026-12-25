@@ -47,26 +47,29 @@ fn main() -> Result<(), String> {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return Ok(());
     }
-    println!("cargo:rerun-if-changed=../../assets/app-icon/vectorcraft.ico");
-    println!("cargo:rerun-if-changed=../../assets/app-icon/vectorcraft-nightly.ico");
+    println!("cargo:rerun-if-changed=../../assets/branding/VectorStrike.ico");
+    println!("cargo:rerun-if-env-changed=VECTORSTRIKE_REQUIRE_WINRES");
     println!("cargo:rerun-if-env-changed=VECTORCRAFT_REQUIRE_WINRES");
     let mut res = winresource::WindowsResource::new();
-    res.set_icon(build_channel::windows_icon_path(nightly))
-        .set("ProductName", if nightly { "VectorCraft Nightly" } else { "VectorCraft" })
-        .set("FileDescription", if nightly { "VectorCraft Nightly vector illustration editor" } else { "VectorCraft vector illustration editor" })
-        .set("CompanyName", "Learning Machines LLC")
-        .set("LegalCopyright", "Copyright (c) the VectorCraft authors. MIT OR Apache-2.0.")
-        .set("OriginalFilename", "vectorcraft.exe")
-        .set("InternalName", "vectorcraft");
+    res.set_icon("../../assets/branding/VectorStrike.ico")
+        .set("ProductName", if nightly { "VectorStrike Nightly" } else { "VectorStrike" })
+        .set("FileDescription", if nightly { "VectorStrike Nightly vector illustration editor" } else { "VectorStrike vector illustration editor" })
+        .set("CompanyName", "PWDS / VectorStrike contributors")
+        .set(
+            "LegalCopyright",
+            "Upstream VectorCraft: Copyright (c) 2026 ArtCraft Team and the VectorCraft contributors. VectorStrike changes: see NOTICE.",
+        )
+        .set("OriginalFilename", "vectorstrike.exe")
+        .set("InternalName", "vectorstrike");
     if nightly {
         // The Launcher verifies the PE ProductVersion against the exact feed identity, not FileVersion.
         res.set("ProductVersion", &built_version);
     }
     if let Err(e) = res.compile() {
-        if std::env::var_os("VECTORCRAFT_REQUIRE_WINRES").is_some() {
+        if std::env::var_os("VECTORSTRIKE_REQUIRE_WINRES").is_some() || std::env::var_os("VECTORCRAFT_REQUIRE_WINRES").is_some() {
             return Err(format!("embedding Windows resources failed: {e}"));
         }
-        println!("cargo:warning=vectorcraft.exe built without icon/version resources: {e}");
+        println!("cargo:warning=vectorstrike.exe built without icon/version resources: {e}");
     }
     Ok(())
 }

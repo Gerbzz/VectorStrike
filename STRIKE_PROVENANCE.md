@@ -1,0 +1,11 @@
+# VectorStrike source and packaging note
+
+This VectorStrike integration is replayed onto `storytold/vectorcraft` commit `2d91fa004e75ab2342b2fa578062c47ccb217eeb` (upgraded from prior checkpoint `231a97dd51a8dc39f62449ee81bc490f7ba9fe5c`, +43,168 upstream commits). The existing Rust document engine, command history, renderer, SVG/PDF/CAD/Affinity/CDR stack, and egui desktop editor remain the foundation. Internal `vectorcraft-*` crate names identify upstream code; the desktop binary target is `vectorstrike`.
+
+Original upstream code is MIT OR Apache-2.0 (with unmodified third-party notices retained in `NOTICE`, `ATTRIBUTION.md`, `ASSETS.md`, and `licenses/`, including `acadrust` MPL-2.0 via `craft-dwg`). Keep `LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE`, `ATTRIBUTION.md`, and applicable third-party license files with any distributed build. Modified first-party manifests (`apps/vectorcraft/Cargo.toml`, `crates/engine/Cargo.toml`, `crates/format/Cargo.toml`, `crates/ui-egui/Cargo.toml`) omit `license.workspace = true` while their original upstream portions retain the donor grants.
+
+Approved VectorStrike branding (`assets/branding/VectorStrike.{png,ico}`, `assets/branding/VectorStrike-128.rgba`, `docs/branding/VectorStrike.webp`, and PWDS company marks) is embedded directly into the Windows PE resource (`apps/vectorcraft/build.rs`) and runtime UI mark (`crates/ui-egui/src/brand.rs`). Upstream ArtCraft brand marks (`docs/brand/`), donor app icons (`assets/app-icon/`), upstream CI workflows (`.github/workflows/*`), agent instruction files (`AGENTS.md`, `CLAUDE.md`), and upstream ArtCraft auto-update checks (`updates_ui.rs` / `disable_updates()`) are removed or disabled.
+
+User settings, logs, recovery copies, libraries, and caches are isolated to `%APPDATA%\VectorStrike` on Windows (`~/Library/Application Support/VectorStrike` on macOS, `~/.config/vectorstrike` on Linux) and portable `VectorStrikeData`.
+
+Primary native acceptance fixture: `cargo test --locked -p vectorcraft-engine --test vectorstrike_workflow`. This creates and edits a rectangle, verifies undo/redo, saves/reopens `.vstrike` (`"format": "vstrike"`), exports SVG, and rejects a malformed document without replacing the open one.

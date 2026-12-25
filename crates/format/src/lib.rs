@@ -78,8 +78,28 @@ pub use craft_vectorcraft_format::base64::{decode as base64_decode, decoded_len 
 use craft_vectorcraft_format::stream::{FileHeader, Indent, KeyScan, write_file_json};
 pub use craft_vectorcraft_format::{
     BLOB_MAGIC, COMPRESSED_SINCE, EXTENSION, ICC_MIME, INFINITE_CANVAS_SINCE, INLINE_MAX, LEGACY_EXTENSION, LIVE_STAR_SINCE, MIN_VERSION,
-    PREVIEW_MAX, is_compressed, json_part, sniff,
+    PREVIEW_MAX, is_compressed, json_part,
 };
+/// The native extension written by VectorStrike.
+pub const STRIKE_EXTENSION: &str = "vstrike";
+
+/// Does `bytes` look like a native `.vstrike`, `.vectorcraft` or `.drawcraft` file?
+pub fn sniff(bytes: &[u8]) -> bool {
+    if craft_vectorcraft_format::sniff(bytes) {
+        return true;
+    }
+    use std::io::Read as _;
+    let mut head = [0u8; 512];
+    let n = if is_compressed(bytes) {
+        flate2::read::GzDecoder::new(bytes).read(&mut head).unwrap_or(0)
+    } else {
+        let n = bytes.len().min(head.len());
+        head[..n].copy_from_slice(&bytes[..n]);
+        n
+    };
+    let s = String::from_utf8_lossy(&head[..n]);
+    s.trim_start().starts_with('{') && s.contains("\"vstrike\"")
+}
 use stream::Out;
 
 /// The newest version VectorCraft writes and opens. The shared envelope crate also accepts version 7,
@@ -143,7 +163,7 @@ impl ReadCaps {
 
 /// Is `ext` (without the dot, any case) a native document extension?
 pub fn is_native_ext(ext: &str) -> bool {
-    ext.eq_ignore_ascii_case(EXTENSION) || ext.eq_ignore_ascii_case(LEGACY_EXTENSION)
+    ext.eq_ignore_ascii_case(STRIKE_EXTENSION) || ext.eq_ignore_ascii_case(EXTENSION) || ext.eq_ignore_ascii_case(LEGACY_EXTENSION)
 }
 
 /// Does the file name or path end in a native document extension?
@@ -199,6 +219,14 @@ fn preview_mime(bytes: &[u8]) -> &'static str {
     if bytes.starts_with(&[0xff, 0xd8]) { "image/jpeg" } else { vectorcraft_doc::links::PROXY_MIME }
 }
 
+/// Native file format identity written by [`save_to`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NativeIdentity {
+    #[default]
+    VectorCraft,
+    VectorStrike,
+}
+
 /// How [`save_with`] writes a document.
 #[derive(Clone, Debug)]
 pub struct SaveOptions {
@@ -222,6 +250,8 @@ pub struct SaveOptions {
     /// Decimal places to round path anchors and handles to ([`Document::round_geometry`]), at
     /// most [`MAX_PRECISION`] (a larger value rounds to that many); `None` writes them exactly.
     pub precision: Option<u8>,
+    /// Envelope identity (`vectorcraft` vs `vstrike`).
+    pub identity: NativeIdentity,
 }
 
 /// The most decimal places [`SaveOptions::precision`] rounds path geometry to.
@@ -239,6 +269,7 @@ impl Default for SaveOptions {
             pdf: None,
             pdf_compatible: None,
             precision: None,
+            identity: NativeIdentity::VectorCraft,
         }
     }
 }
@@ -478,7 +509,11 @@ pub fn save_to(doc: &Document, o: &SaveOptions, w: impl Write) -> Result<Limited
     let profiles: BTreeMap<&str, Image> = o.profiles.iter().map(|(name, icc)| (name.as_str(), out_blobs.image(ICC_MIME, icc, false))).collect();
     let pdf = o.pdf.as_deref().map(|p| out_blobs.image("application/pdf", p, false));
     let mut out = if o.compress { Out::Gz(Box::new(Gz::new(w).map_err(encode_err)?)) } else { Out::Plain(w) };
-    let generator = format!("VectorCraft {}", env!("CARGO_PKG_VERSION"));
+    let generator_name = match o.identity {
+        NativeIdentity::VectorStrike => "VectorStrike",
+        NativeIdentity::VectorCraft => "VectorCraft",
+    };
+    let generator = format!("{generator_name} {}", env!("CARGO_PKG_VERSION"));
     let preview = o.preview.as_deref().map(|png| Image::inline("image/png", png));
     let header = FileHeader {
         version: o.version,
@@ -488,7 +523,8 @@ pub fn save_to(doc: &Document, o: &SaveOptions, w: impl Write) -> Result<Limited
         profiles: &profiles,
         pdf: pdf.as_ref(),
     };
-    write_file_json(&mut out, &header, pretty, |document| {
+    let mut writer = FormatTagWriter::new(&mut out, o.identity == NativeIdentity::VectorStrike && o.version >= 3);
+    write_file_json(&mut writer, &header, pretty, |document| {
         let mut scan = KeyScan::new(document);
         // Without blobs no key matters.
         scan.active = images.is_none() && !blobs.is_empty();
@@ -516,6 +552,7 @@ pub fn save_to(doc: &Document, o: &SaveOptions, w: impl Write) -> Result<Limited
         Ok(images.unwrap_or_else(|| entries.images(&used, &mut out_blobs)))
     })
     .map_err(encode_err)?;
+    writer.flush_pending().map_err(encode_err)?;
     if o.compress {
         let json = out.written().unwrap_or(0);
         let tail: Vec<u64> = out_blobs.parts().iter().map(|p| p.bytes.len() as u64).collect();
@@ -563,6 +600,81 @@ impl<'a> Entries<'a> {
 
 fn encode_err(e: impl std::fmt::Display) -> FormatError {
     FormatError::Encode(e.to_string())
+}
+
+/// Replaces the first occurrence of `needle` with `replacement` in `haystack`.
+fn replace_first_bytes(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Option<Vec<u8>> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    let pos = haystack.windows(needle.len()).position(|w| w == needle)?;
+    let mut out = Vec::with_capacity(haystack.len() - needle.len() + replacement.len());
+    out.extend_from_slice(&haystack[..pos]);
+    out.extend_from_slice(replacement);
+    out.extend_from_slice(&haystack[pos + needle.len()..]);
+    Some(out)
+}
+
+/// Streaming writer that rewrites the opening JSON envelope `"format":"vectorcraft"` to
+/// `"format":"vstrike"` once, then forwards all remaining bytes directly.
+struct FormatTagWriter<W: Write> {
+    inner: W,
+    pending: Vec<u8>,
+    done: bool,
+}
+
+impl<W: Write> FormatTagWriter<W> {
+    fn new(inner: W, rewrite: bool) -> Self {
+        Self { inner, pending: if rewrite { Vec::with_capacity(96) } else { Vec::new() }, done: !rewrite }
+    }
+
+    fn flush_pending(&mut self) -> std::io::Result<()> {
+        if self.done {
+            return Ok(());
+        }
+        self.done = true;
+        let bytes = std::mem::take(&mut self.pending);
+        let rewritten = replace_first_bytes(&bytes, b"\"format\":\"vectorcraft\"", b"\"format\":\"vstrike\"")
+            .or_else(|| replace_first_bytes(&bytes, b"\"format\": \"vectorcraft\"", b"\"format\": \"vstrike\""));
+        match rewritten {
+            Some(out) => self.inner.write_all(&out),
+            None => self.inner.write_all(&bytes),
+        }
+    }
+}
+
+impl<W: Write> Write for FormatTagWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.done {
+            return self.inner.write(buf);
+        }
+        self.pending.extend_from_slice(buf);
+        if self.pending.len() >= 96 || self.pending.windows(9).any(|w| w == b"\"version\"") {
+            self.flush_pending()?;
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.flush_pending()?;
+        self.inner.flush()
+    }
+}
+
+/// Normalizes a `.vstrike` envelope header (`"format": "vstrike"`) to `"vectorcraft"` in the
+/// opening bytes so the shared `craft-vectorcraft-format` envelope reader accepts it natively.
+fn normalize_vstrike_json(json: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    let head_len = json.len().min(256);
+    let head = &json[..head_len];
+    let replaced = replace_first_bytes(head, b"\"format\":\"vstrike\"", b"\"format\":\"vectorcraft\"")
+        .or_else(|| replace_first_bytes(head, b"\"format\": \"vstrike\"", b"\"format\": \"vectorcraft\""));
+    match replaced {
+        Some(mut out) => {
+            out.extend_from_slice(&json[head_len..]);
+            std::borrow::Cow::Owned(out)
+        }
+        None => std::borrow::Cow::Borrowed(json),
+    }
 }
 
 /// The document's JSON: its version 1 form `v1`, else `d` (generic, not `dyn Write`: serde_json
@@ -664,28 +776,29 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
         e => FormatError::NotVectorcraft(e.to_string()),
     };
     // The document and the saved PDF preference come from one pass over the JSON.
-    let (mut f, pdf_compatible) = match within_budgets(max_nodes, max_values, || Contents::<Document>::read_with_pdf_preference(file.json())) {
+    let json_bytes = normalize_vstrike_json(file.json());
+    let (mut f, pdf_compatible) = match within_budgets(max_nodes, max_values, || Contents::<Document>::read_with_pdf_preference(&json_bytes)) {
         Ok(read) => read,
         // That pass refuses a `pdfCompatible` that is not a boolean, and any other data error.
         // When it stopped at the preference, the file is read again without it, and only then is
         // its JSON scanned for the preference a second time, so such a file opens as before. Any
         // other error, such as a document past a budget, is returned without a second read.
-        Err(ReadError::Json(e)) if e.is_data() && refused_preference_at(file.json(), &e) => {
-            let f = within_budgets(max_nodes, max_values, || Contents::<Document>::read(file.json())).map_err(read_error)?;
-            let (preference, present) = pdf_members(file.json()).map_err(|e| FormatError::NotVectorcraft(e.to_string()))?;
+        Err(ReadError::Json(e)) if e.is_data() && refused_preference_at(&json_bytes, &e) => {
+            let f = within_budgets(max_nodes, max_values, || Contents::<Document>::read(&json_bytes)).map_err(read_error)?;
+            let (preference, present) = pdf_members(&json_bytes).map_err(|e| FormatError::NotVectorcraft(e.to_string()))?;
             let pdf_compatible = preference.unwrap_or(present);
             (f, pdf_compatible)
         }
         Err(e) => return Err(read_error(e)),
     };
     check_version(f.version)?;
-    let info = FileInfo { version: f.version, legacy: f.format == LEGACY_EXTENSION, pdf_compatible, has_preview: envelope_has_preview(file.json()) };
+    let info = FileInfo { version: f.version, legacy: f.format == LEGACY_EXTENSION, pdf_compatible, has_preview: envelope_has_preview(&json_bytes) };
     // A version 1 document saved before VectorCraft 0.21.0, or for an app before it (an older file
     // version): its Twist angles turned the other way. The app that wrote it is read from the JSON
     // before the data after it is taken; the walk's depth is bounded by the JSON reader's nesting
     // limit.
     let current_file = f.version >= PLACED_SINCE;
-    f.document.migrate_twist_angles(|| current_file && vectorcraft_doc::twist::written_clockwise(generator(file.json()).as_deref()));
+    f.document.migrate_twist_angles(|| current_file && vectorcraft_doc::twist::written_clockwise(generator(&json_bytes).as_deref()));
     // The bytes after the JSON, read in one pass: the images' first, then the profiles'.
     let entries: Vec<[u64; 2]> = f.images.values().chain(f.profiles.values()).filter_map(|i| i.blob).collect();
     let tail = file.entries(&entries)?;

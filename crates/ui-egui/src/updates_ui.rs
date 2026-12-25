@@ -11,13 +11,11 @@ use craft::update::stack_dialogs::{CheckChoice, UpdateCheckDialog, UpdatePromptD
 #[cfg(not(target_arch = "wasm32"))]
 use craft::update::updater::{Action, Status, Updater};
 
-/// Whether this build checks for, downloads and installs VectorCraft's releases itself. A nightly
-/// does not: ArtCraft Launcher manages its updates, and the updater keeps its records, downloads
-/// and logs in the stable app's folders (`%LOCALAPPDATA%\VectorCraft` on Windows), which the
-/// profile fence refuses.
+/// Automatic upstream ArtCraft/VectorCraft self-updates are disabled in VectorStrike so the app
+/// never prompts users to overwrite VectorStrike with upstream VectorCraft releases.
 #[cfg(not(target_arch = "wasm32"))]
-const fn app_updates_allowed_for(identity: crate::os_window::LaunchIdentity) -> bool {
-    crate::os_window::stable_services_for(identity)
+const fn app_updates_allowed_for(_identity: crate::os_window::LaunchIdentity) -> bool {
+    false
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -78,13 +76,21 @@ impl Default for Runtime {
 }
 
 impl VectorcraftApp {
-    /// Whether the app asks for a newer release when it starts (off until the desktop app turns it on).
-    /// Turning it on again while the wait runs leaves the wait as it is, and once the check at
-    /// start has begun, or a manual check took its place, it starts no other wait.
+    /// Permanently disables upstream update checks, downloads, and pending installs for this app instance.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn disable_updates(&mut self) {
+        let rt = &mut self.updates_rt;
+        rt.allowed = false;
+        rt.startup_wait = None;
+        rt.startup_done = true;
+        rt.updater = None;
+    }
+
+    /// Whether the app asks for a newer release when it starts (off in VectorStrike; see [`Self::disable_updates`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn set_startup_update_check(&mut self, on: bool) {
         let rt = &mut self.updates_rt;
-        if !on {
+        if !on || !rt.allowed {
             rt.startup_wait = None;
         } else if rt.startup_wait.is_none() && !rt.startup_done {
             rt.startup_wait = Some(STARTUP_CHECK_PASSES);
@@ -117,14 +123,13 @@ pub(crate) fn check(app: &mut VectorcraftApp) -> Result<Value, String> {
         let at_start = app.updates_rt.startup_wait.take().is_some();
         app.updates_rt.startup_done = true;
         let Some(updater) = app.updates_rt.updater() else {
-            // A nightly's updates are the Launcher's: say so, rather than offer a stable release
-            // that would install over the profile this build has to stay inside.
             dialogs.with(|h| {
                 // One notice is enough: a second Check while it is open shows nothing new.
                 if !h.is_open::<HostedAlert>() {
                     h.open(HostedAlert::new(Alert::new(
-                        tl!("VectorCraft Updates").to_string(),
-                        tl!("VectorCraft Nightly's updates come from ArtCraft Launcher.").to_string(),
+                        "VectorStrike Updates".to_string(),
+                        "Automatic upstream updates are disabled in VectorStrike. Manage updates via PWDS Strike Launcher or GitHub releases."
+                            .to_string(),
                     )));
                 }
             });

@@ -385,8 +385,8 @@ const fn reader(id: &'static str, label: &'static str, extensions: &'static [&'s
 pub const FORMATS: &[Format] = &[
     Format {
         id: "vectorcraft",
-        label: "VectorCraft",
-        extensions: &[vectorcraft_format::EXTENSION, vectorcraft_format::LEGACY_EXTENSION],
+        label: "VectorStrike",
+        extensions: &[vectorcraft_format::STRIKE_EXTENSION, vectorcraft_format::EXTENSION, vectorcraft_format::LEGACY_EXTENSION],
         mime: "application/json",
         read: true,
         write: true,
@@ -629,6 +629,7 @@ pub fn reads_as_dwg(id: &str) -> bool {
 
 /// Every extension `document.open` reads (the "All readable files" filter of open dialogs).
 pub const OPEN_EXTS: &[&str] = &[
+    "vstrike",
     "vectorcraft",
     "drawcraft",
     "svg",
@@ -763,6 +764,7 @@ fn text_document_filters() -> impl Iterator<Item = (&'static str, &'static [&'st
 /// Every extension File → Place reads: [`OPEN_EXTS`], [`TEXT_EXTS`], [`RTF_EXTS`],
 /// [`DOCX_EXTS`] and [`DOC_EXTS`].
 pub const PLACE_EXTS: &[&str] = &[
+    "vstrike",
     "vectorcraft",
     "drawcraft",
     "svg",

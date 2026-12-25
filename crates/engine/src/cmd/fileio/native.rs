@@ -168,6 +168,7 @@ pub(super) fn save_options(cmd: &str, f: &Format, doc: &Document, p: &Value) -> 
         version: o.version.unwrap_or_else(|| vectorcraft_format::version_for(doc)),
         include_linked: o.include_linked,
         precision: o.precision.map(|v| precision(cmd, &v)).transpose()?,
+        identity: vectorcraft_format::NativeIdentity::VectorStrike,
         ..SaveOptions::default()
     };
     if o.embed_profiles.unwrap_or(true) {
