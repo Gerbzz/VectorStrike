@@ -5,7 +5,8 @@
 //!   width profiles, fitted or dotted dashes as the canvas's filled outlines and brushed strokes
 //!   as their brush art), opacity and blend modes (transparency groups),
 //!   clip groups, linear/radial gradients (shadings), pattern fills and strokes as their tiles and
-//!   freeform gradients as images (clipped to what they paint), embedded images (resampled and
+//!   freeform and Perceptual gradients, gradients mixed around the hue wheel and dithered gradient fills as images at the raster
+//!   effects resolution (clipped to what they paint), embedded images (resampled and
 //!   compressed as the Compression settings say) and text as outlined glyph paths, or as real
 //!   text in embedded subset fonts (Advanced). Colours are converted, tagged with ICC profiles and
 //!   given an output intent as the Output settings say. Hidden objects,
@@ -16,7 +17,8 @@
 //!   printer's marks around it (the media box), drawn in Registration. [`PdfSettings`] is the Save PDF
 //!   dialog's model (standard, compatibility, General, Compression, Marks and Bleeds, Output,
 //!   Advanced, Security); options the writer doesn't apply yet come back as warnings. With Preserve
-//!   Editing the native document rides along as an embedded file ([`editing()`]). Each page can
+//!   Editing the native document rides along as an embedded file ([`editing()`]), and the first
+//!   page can carry a `.ai` file's editing copy of the art ([`PrivateData`]). Each page can
 //!   carry a thumbnail ([`Thumbnail`], drawn by the caller), and Fast Web View writes a linearised
 //!   file (still linearised when encrypted). A PDF 1.3 file ([`PdfSettings::pdf13`]) must be flat:
 //!   the app flattens the document first, and the writer refuses transparency that is left.
@@ -31,7 +33,8 @@
 //!   inks (Separation, DeviceN) as spot swatches at a tint; a file painted mostly in CMYK opens as a
 //!   CMYK document. [`ImportOptions`] pick the pages, the box each
 //!   artboard gets ([`CropTo`]) and the password; [`info`] lists the pages and their boxes.
-//!   The native document a PDF carries comes back too ([`ImportReport::native`], [`editing()`]).
+//!   The native document a PDF carries comes back too ([`ImportReport::native`], [`editing()`]),
+//!   and [`file_info()`] reads its File Info (the information dictionary and the XMP packet).
 //! - Presets: named settings, the built-in ones generated in code ([`builtin_presets`]).
 //! - [`print()`] lays a document out on paper as File → Print does ([`PrintSettings`]) and writes
 //!   the job as a print-ready PDF: composite or one page per ink.
@@ -39,44 +42,80 @@
 //!   security handler, the algorithm following the compatibility ([`Encryption`]); either password
 //!   opens an encrypted file.
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 mod editing;
 mod encrypt;
 mod export;
+mod file_info;
 mod forms;
 mod images;
 mod import;
 mod import_color;
+mod import_fonts;
 mod import_image;
 mod import_lines;
 mod import_mask;
+mod import_profile;
+pub use import_profile::is_cmyk_profile_note;
 mod import_scan;
 mod import_shading;
+mod import_syllables;
 mod import_text;
+mod import_transfer;
 mod lab_spot;
 mod linearize;
 mod marks;
 mod output;
+mod page_widths;
 mod pages;
 mod patch;
 mod pdfx;
+mod piece_info;
 mod post;
-mod presets;
 mod print;
+mod rgb_spot;
 mod settings;
+mod streams;
+mod surface;
 mod syntax;
+mod tags;
+mod unpainted;
 
 pub use editing::{EDITING_FILE, Editing, LEGACY_EDITING_FILE, editing, editing_with};
-pub use encrypt::Encryption;
-pub use export::{export, export_with_report, page_areas};
-pub use import::{OFF_ARTBOARD_NOTE, import, import_with_report};
-pub use pages::{PageInfo, PdfInfo, illustrator_data, info, is_postscript};
+pub use export::{CMYK_DOCUMENT, check_page_sizes, export, export_with_report, page_areas, writes_hidden_layers};
+pub use file_info::{FileInfo, MAX_TEMPLATE_BYTES, file_info, metadata_template, read_template};
+pub use import::{
+    CONFLICTING_GLYPHS_NOTE, INVISIBLE_TEXT_NOTE, MIXED_INKS_NOTE, OFF_ARTBOARD_NOTE, OUTLINED_TEXT_NOTE, PAGE_EDGE_TOLERANCE, PAGE_STEP,
+    PAST_PAGE_NOTE, RESHAPED_TEXT_NOTE, STOP_INKS_NOTE, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, holds_outlines, import, import_opened,
+    import_with_report, is_glyph_line_outlines, is_glyph_outlines, is_inks_note, is_outlines_note, page_step,
+};
+#[cfg(any(test, feature = "read-count"))]
+pub use import::{form_content_of, function_evaluations_of, imports_of};
+#[cfg(any(test, feature = "read-count"))]
+pub use import_scan::form_content_limit;
+#[cfg(any(test, feature = "read-count"))]
+pub use import_shading::function_evaluation_limit;
+pub use import_text::style_split;
+pub use marks::{leaves_out_bleed, page_bleed, printer_marks};
+pub use output::{ActiveProfiles, CmykImages, keeps_process_numbers};
+pub use page_widths::{FontWidths, PageWidths};
+pub use pages::{
+    IllustratorData, Opened, PageInfo, PdfInfo, TrimPages, has_illustrator_data, illustrator_data, illustrator_data_without_pdf_part, info,
+    is_postscript, open_pdf, read_illustrator_data_without_pdf_part, read_illustrator_data_without_pdf_part_with,
+};
+#[cfg(any(test, feature = "read-count"))]
+pub use pages::{read_mark, reads_of, reads_of_since};
+pub use piece_info::{PRIVATE_CHUNK, PrivateData};
 pub use post::{THUMBNAIL_SIZE, Thumbnail};
-pub use presets::*;
 pub use print::*;
 pub use settings::*;
+pub use tags::check_tagged;
 
 use vectorcraft_doc::Document;
+
+/// The application's name, which the built-in presets and their descriptions carry.
+pub const APP: &str = "VectorCraft";
 
 /// Export options: the Save PDF settings plus what one export run decides (pages, title, date).
 #[derive(Clone, Debug, Default)]
@@ -86,10 +125,20 @@ pub struct PdfOptions {
     pub artboards: Option<Vec<usize>>,
     /// Document title for the metadata; `None` = the document's title.
     pub title: Option<String>,
+    /// Ask PDF viewers to display the document title instead of the file name.
+    pub display_doc_title: bool,
+    /// Tag the file: a structure tree with a paragraph (`/P`) for each type object that draws
+    /// content in reading order, and everything else marked as an artifact. Refused in PDF 1.3 files
+    /// ([`check_tagged`]).
+    pub tagged: bool,
     /// Creation date as Unix seconds (UTC); `None` = now (native) / omitted (wasm). PDF/A needs a date.
     pub created: Option<i64>,
+    /// Modification date as Unix seconds (UTC); `None` = the creation date.
+    pub modified: Option<i64>,
     /// The native document (`.vectorcraft` bytes) Preserve Editing embeds.
     pub native: Option<Vec<u8>>,
+    /// The editing copy of the art for every page's `PieceInfo`, as a `.ai` file carries it.
+    pub private_data: Option<PrivateData>,
     /// The pages drawn small, in page order: what Embed Page Thumbnails embeds (the writer
     /// doesn't draw; [`page_areas`] says what each page shows).
     pub thumbnails: Vec<Thumbnail>,
@@ -109,7 +158,8 @@ impl PdfOptions {
 pub struct ImportOptions {
     /// Import at most this many pages (of those picked); `None` = all of them.
     pub max_pages: Option<usize>,
-    /// Horizontal gap in points between the artboards created for consecutive pages.
+    /// Horizontal gap in points between the artboards created for consecutive pages (on trim
+    /// boxes, plus the document's bleed on both sides).
     pub artboard_gap: f64,
     /// 0-based pages to import, in this order; `None` = every page.
     pub pages: Option<Vec<usize>>,
@@ -122,11 +172,40 @@ pub struct ImportOptions {
     /// Optional content groups become layers (else each page is one layer, without the art
     /// that is off).
     pub layers: bool,
+    /// The file is an editor's own document (`.ai`): RGB in its `ICCBased` spaces keeps its numbers
+    /// (see `Colors::uncalibrated_rgb`). Off for PDFs, whose profiles stand.
+    pub uncalibrated_rgb: bool,
+    /// Type in a font the file embeds and this machine lacks is drawn in glyphs built from the
+    /// file's own, kept with the document (default); off, it is set in the fallback font, with the
+    /// missing-font warning, as before.
+    pub embedded_fonts: bool,
+    /// A stroke that the file draws wider in one direction than in another, as no stroke of one
+    /// weight is, becomes a filled path of its outline (default); off, it is a stroke of its mean
+    /// weight, so the bounds of the art are those of its paths.
+    pub line_outlines: bool,
+    /// The weights and dashes of the strokes of paths are kept within the ranges a document takes
+    /// ([`vectorcraft_doc::StrokeLayer::keep_in_range`]) (default); off, they are as the file sets
+    /// them, for a caller that scales the art and then keeps them in range itself
+    /// ([`vectorcraft_doc::Node::keep_strokes_in_range`]). A dash phase too large for the reader's
+    /// numbers gives a solid stroke either way.
+    pub strokes_in_range: bool,
 }
 
 impl Default for ImportOptions {
     fn default() -> Self {
-        Self { max_pages: None, artboard_gap: 36.0, pages: None, crop: CropTo::default(), password: None, text_as: TextAs::default(), layers: true }
+        Self {
+            max_pages: None,
+            artboard_gap: 36.0,
+            pages: None,
+            crop: CropTo::default(),
+            password: None,
+            text_as: TextAs::default(),
+            layers: true,
+            uncalibrated_rgb: false,
+            embedded_fonts: true,
+            line_outlines: true,
+            strokes_in_range: true,
+        }
     }
 }
 
@@ -148,6 +227,7 @@ settings::choice! {
         Art = "art", "Art";
         /// The visible page area (what viewers show).
         Crop = "crop", "Crop";
+        /// The finished page: an import takes the bleed box round it as the document's bleed.
         Trim = "trim", "Trim";
         Bleed = "bleed", "Bleed";
         /// The whole sheet.
@@ -162,13 +242,28 @@ pub struct ImportReport {
     pub warnings: Vec<String>,
     /// The native document the PDF carries (written with Preserve Editing), if any.
     pub native: Option<Editing>,
+    /// Every page shows only text, over an editor's private data: that data, where it reads,
+    /// is the file's art (a file saved without its PDF part shows a notice there instead).
+    pub only_text: bool,
+    /// The original frame of a single page with Illustrator editing data before bounding crop.
+    pub bounding_source: Option<kurbo::Rect>,
+    /// The first imported page's unrotated trim frame in points, mapped into the document.
+    /// Absent when the imported pages use different rotations or scales for their art.
+    pub graphic_style_trim_transform: Option<kurbo::Affine>,
+    /// The size in points of a unit of the first page read's user space: the `UserUnit` the PDF
+    /// reader applies to that page (1 for a page without one). The page came in at its size in
+    /// points, its numbers times this.
+    pub user_unit: f64,
 }
 
 /// Result of an export with non-fatal warnings (features approximated or dropped).
 #[derive(Clone, Debug)]
 pub struct ExportReport {
     pub bytes: Vec<u8>,
+    /// What the file leaves out of the document or writes differently.
     pub warnings: Vec<String>,
+    /// Notes on the options: one the export didn't apply or applied another way.
+    pub setting_notes: Vec<String>,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq)]
@@ -181,6 +276,9 @@ pub enum PdfError {
     Unsupported(String),
     #[error("PDF writer error: {0}")]
     Write(String),
+    /// The caller asked for the export to stop ([`vectorcraft_doc::cancel`]).
+    #[error("cancelled")]
+    Cancelled,
     #[error("cannot read PDF: {0}")]
     Parse(String),
     #[error("the PDF has no pages")]
@@ -194,7 +292,7 @@ pub enum PdfError {
     #[error("page {0} does not exist (the PDF has {1})")]
     BadPage(usize, usize),
     #[error(
-        "this is a PostScript file (an .ai saved in an older format or without PDF compatibility, or an EPS file), which can't be opened yet: save it as PDF, PDF-compatible .ai or SVG"
+        "this is a PostScript file (an .ai saved in an older format or without PDF compatibility, or an EPS file), not a PDF: File › Open and File › Place read it as EPS"
     )]
     PostScript,
     #[error(
@@ -203,65 +301,19 @@ pub enum PdfError {
     PlaceholderOnly,
 }
 
+impl From<craft::pdf::write::WriteError> for PdfError {
+    fn from(error: craft::pdf::write::WriteError) -> Self {
+        Self::Write(error.to_string())
+    }
+}
+
+impl From<SettingsError> for PdfError {
+    fn from(e: SettingsError) -> Self {
+        Self::BadSetting(e.message)
+    }
+}
+
+#[cfg(test)]
+use tests::{import_fidelity as tests_import_fidelity, live_text as tests_live_text, stroke as tests_stroke};
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-mod tests_blend;
-#[cfg(test)]
-mod tests_charstroke;
-#[cfg(test)]
-mod tests_cmykblend;
-#[cfg(test)]
-mod tests_cmykimages;
-#[cfg(test)]
-mod tests_compression;
-#[cfg(test)]
-mod tests_dashalign;
-#[cfg(test)]
-mod tests_editing;
-#[cfg(test)]
-mod tests_encrypt;
-#[cfg(test)]
-mod tests_focal;
-#[cfg(test)]
-mod tests_fx;
-#[cfg(test)]
-mod tests_import_color;
-#[cfg(test)]
-mod tests_import_fidelity;
-#[cfg(test)]
-mod tests_import_layers;
-#[cfg(test)]
-mod tests_import_lines;
-#[cfg(test)]
-mod tests_import_options;
-#[cfg(test)]
-mod tests_layers;
-#[cfg(test)]
-mod tests_live_text;
-#[cfg(test)]
-mod tests_marks;
-#[cfg(test)]
-mod tests_output;
-#[cfg(test)]
-mod tests_pdf13;
-#[cfg(test)]
-mod tests_pdfx;
-#[cfg(test)]
-mod tests_presets;
-#[cfg(test)]
-mod tests_print;
-#[cfg(test)]
-mod tests_printadvanced;
-#[cfg(test)]
-mod tests_realtext;
-#[cfg(test)]
-mod tests_settings;
-#[cfg(test)]
-mod tests_stroke;
-#[cfg(test)]
-mod tests_strokeout;
-#[cfg(test)]
-mod tests_textstroke;
-#[cfg(test)]
-mod tests_webview;

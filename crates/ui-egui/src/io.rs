@@ -1,694 +1,76 @@
-//! File I/O through the injected services (pick, read, write, download, reveal); the engine's
-//! `fileio` decodes, encodes and saves every format.
+//! File I/O through the injected services (read, write, download, reveal) and the file service's
+//! pickers; the engine's `fileio` decodes, encodes and saves every format.
 
 use serde_json::{Value, json};
 use vectorcraft_doc::SavedView;
+use vectorcraft_doc::cancel;
 use vectorcraft_engine::EngineError;
-use vectorcraft_engine::cmd::fileio::{self, Format, SAVE_FORMATS, SaveMode, SavePlan};
+use vectorcraft_engine::cmd::fileio::progress::{self, Progress};
+use vectorcraft_engine::cmd::fileio::{self, Format, SAVE_FORMATS, SaveMode, SavePlan, TEMPLATE_FORMATS};
 
 use crate::background::{self, Writer};
 use crate::dialogs::svg_options;
-use crate::state::Dialog;
-use crate::{FilePick, Services, VectorcraftApp, dialogs};
+use crate::{Services, VectorcraftApp, dialogs};
 
-/// Template extensions New from Template's open dialog lists first.
-const TEMPLATE_EXTS: &[&str] = &["vctemplate", "ait", "vstrike", "vectorcraft", "drawcraft"];
+pub(crate) mod export;
+mod open;
+mod read_only_save;
+pub(crate) mod save;
 
-/// Open bytes of any readable format as a new document (templates open untitled); swatch and
-/// graphic style library files open in the library panel, Libraries panel files are added to it,
-/// and flattener, PDF, print and perspective grid presets files are imported. → `document.open`'s result for a document opened now (its
-/// `warnings` say what didn't come in as it was), else null.
-pub fn open_bytes(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<String>) -> Result<Value, String> {
-    let ext = fileio::extension(name);
-    // A WebAssembly plug-in is installed.
-    if vectorcraft_engine::cmd::plugin::EXTS.contains(&ext.as_str()) {
-        let r =
-            app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(bytes), "name": path.as_deref().unwrap_or(name)}))?;
-        app.status(format!("Installed plug-in {}", r["name"].as_str().unwrap_or(name)));
-        return Ok(Value::Null);
-    }
-    let presets = [
-        (vectorcraft_engine::cmd::flatten::PRESET_EXTS, "flattener.presets.import", "flattener presets"),
-        (vectorcraft_engine::cmd::pdfcmds::PRESET_EXTS, "pdf.preset.import", "PDF presets"),
-        (vectorcraft_engine::cmd::printpresets::PRESET_EXTS, "print.presets.import", "print presets"),
-        (vectorcraft_engine::cmd::perspgrid::PRESET_EXTS, "perspective.presets.import", "perspective grid presets"),
-    ];
-    if let Some((_, import, what)) = presets.iter().find(|(exts, ..)| exts.contains(&ext.as_str())) {
-        let r = app.run(import, serde_json::json!({"data": String::from_utf8_lossy(bytes)}))?;
-        let names: Vec<&str> = r["imported"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-        app.status(format!("Imported {what}: {}", names.join(", ")));
-        return Ok(Value::Null);
-    }
-    if vectorcraft_engine::cmd::library::LIBRARY_EXTS.contains(&ext.as_str()) {
-        return crate::panels::libraries::import(app, json!({"data": String::from_utf8_lossy(bytes)})).map(|_| Value::Null);
-    }
-    let swatches = vectorcraft_engine::cmd::swatchlib::LIBRARY_EXTS.contains(&ext.as_str());
-    if swatches || ext == vectorcraft_doc::style_libs::STYLES_EXT {
-        let p = match path {
-            Some(path) => serde_json::json!({ "path": path }),
-            // `.ase` swatch libraries are binary.
-            None if swatches => serde_json::json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(bytes)}),
-            None => serde_json::json!({"name": name, "data": String::from_utf8_lossy(bytes)}),
-        };
-        let load = if swatches { crate::panels::swatches::load_library } else { crate::panels::graphic_styles::load_library };
-        return load(app, p).map(|_| Value::Null);
-    }
-    // A PDF with several pages or a password asks first (the Import PDF dialog), and so does a
-    // DXF drawing (DXF Import Options).
-    if crate::dialogs::import_pdf::offer(app, name, bytes, path.clone(), None)
-        || crate::dialogs::dxf_import::offer(app, name, bytes, path.clone(), None)
-    {
-        return Ok(Value::Null);
-    }
-    open_document(app, name, bytes, path, &Value::Null)
-}
+#[cfg(test)]
+mod tests_read_only_save;
 
-/// Open a document through the engine loader with the `document.open` options in `p` →
-/// `document.open`'s result.
-pub fn open_document(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<String>, p: &Value) -> Result<Value, String> {
-    let r = fileio::open_bytes_with(&mut app.session, name, bytes, path, p).map_err(|e| e.to_string())?;
-    app.sync_views();
-    if let Some(w) = r["warnings"].as_array().filter(|w| !w.is_empty()) {
-        app.status(format!("Opened with {} note(s): {}", w.len(), w[0].as_str().unwrap_or_default()));
-    }
-    crate::dialogs::missing_links::after_open(app, &r);
-    Ok(r)
-}
+pub use export::{EXPORT_CANCELLED, cancel_exports, export, export_for_screens, export_pdf, hide_exports, reveal, save_command_output};
+pub(crate) use export::{
+    EXPORT_SELECTION, export_files, export_files_then, exported_with_notes, file_url, open_in_app, open_original, reveal_path, run_to_file,
+    save_command_output_named, selection_path, take_selection,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use open::open_unasked;
+pub(crate) use open::{EXPORT_PRESETS, import_bytes, import_presets, open_notes, open_with_on, opened, opened_after_notice, show_opened};
+pub use open::{
+    MAX_RECENT_FILES, OpensAs, ask_revert, install_module, install_plugin, new_from_template, note_recent, open_bytes, open_dialog, open_document,
+    open_path, open_path_with, open_reporting, open_with, opens_as, place_bytes, recent_files, report_open_error,
+};
+#[cfg(test)]
+pub(crate) use open::{RECENT_NOTES, open_file, opened_with_notes, read_for_open};
+pub(crate) use open::{add_session_fonts, caller_notes_recent, open_document_then};
+pub(crate) use open::{host_file_name, install_module_as, open_bytes_reporting, open_page_file_reporting, report_installed};
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use open::{install_listed_archive, plugin_exts};
+#[cfg(test)]
+pub(crate) use save::FILE_TYPES;
+pub(crate) use save::save_current;
+pub(crate) use save::{
+    ReplaceAsk, ask_format_options_with, clear_notes_left, export_path, is_web, notes_of, prepend_save_note, recheck_host_name, report_saved,
+    save_pdf_with, save_under_host_suggestion, show_with_notes, target_path, write_named, write_named_over, write_reporting, write_to,
+};
+pub use save::{
+    SAVE_CANCELED, ask_format_options, ask_pdf_options, cancel_saves, hide_saves, remember_active_artboard, remember_view, save, save_pdf,
+};
+#[cfg(test)]
+pub(crate) use save::{report_write_error, saved_status};
 
-/// A path from the open dialog, or "cancelled".
-fn pick_open(app: &mut VectorcraftApp, pick: &FilePick) -> Result<String, String> {
-    crate::picks::open(app, pick).ok_or_else(|| "cancelled".into())
-}
-
-/// Object › Plug-ins › Install Plug-in…: installs the `.wasm` at `path`, else a picked one (the
-/// web's file picker hands the file to [`open_bytes`], which installs it).
-pub fn install_plugin(app: &mut VectorcraftApp, path: Option<String>) -> Result<Value, String> {
-    let path = match path {
-        Some(p) => p,
-        None if app.services.open_async.is_some() => return open_dialog(app).map(|_| Value::Null),
-        None => pick_open(app, &FilePick { filters: vec![("Plug-ins", vectorcraft_engine::cmd::plugin::EXTS)], ..Default::default() })?,
+/// Suggested application settings export name, using the local calendar date on desktop
+/// and UTC in the browser. An explicitly chosen path still takes precedence.
+pub(crate) fn dated_settings_filename(stem: &str, extension: &str) -> String {
+    #[cfg(not(target_arch = "wasm32"))]
+    let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+    #[cfg(target_arch = "wasm32")]
+    let date = {
+        let secs = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let [year, month, day, ..] = vectorcraft_doc::metadata::civil(i64::try_from(secs).unwrap_or(i64::MAX));
+        format!("{year:04}-{month:02}-{day:02}")
     };
-    let r = app.run("plugin.install", json!({ "path": path }))?;
-    app.status(format!("Installed plug-in {}", r["name"].as_str().unwrap_or_default()));
-    Ok(r)
+    format!("{stem} {date}.{extension}")
 }
 
-/// File → Open…
-pub fn open_dialog(app: &mut VectorcraftApp) -> Result<(), String> {
-    if let Some(f) = app.services.open_async.as_mut() {
-        f();
-        return Ok(());
-    }
-    let path = pick_open(app, &FilePick { filters: fileio::open_filters().collect(), ..Default::default() })?;
-    open_reporting(app, &path).map(|_| ())
-}
-
-/// A file the user asked to open (File › Open, Open Recent, the Home screen, a drop, the Finder)
-/// couldn't be: say so in a dialog as well as the status bar, which is easily missed (#861).
-pub fn report_open_error(app: &mut VectorcraftApp, name: &str, e: &str) {
-    app.status(format!("Couldn't open {name}: {e}"));
-    let message = crate::i18n::fmt(tl!("Can't open “{name}”."), &[("name", name)]);
-    dialogs::confirm::tell(app, &message, &crate::i18n::message(crate::i18n::current(), e));
-}
-
-/// [`open_path`] for a file the user asked for, a failure reported ([`report_open_error`]).
-pub fn open_reporting(app: &mut VectorcraftApp, path: &str) -> Result<Value, String> {
-    let r = open_path(app, path);
-    if let Err(e) = &r {
-        report_open_error(app, &fileio::file_name(path), e);
-    }
-    r
-}
-
-fn read(app: &VectorcraftApp, path: &str) -> Result<Vec<u8>, String> {
-    app.services.read.as_ref().ok_or("no file reader")?(path)
-}
-
-/// Open the file at `path` (see [`open_bytes`]) → `document.open`'s result, or null.
-pub fn open_path(app: &mut VectorcraftApp, path: &str) -> Result<Value, String> {
-    let bytes = read(app, path)?;
-    let r = open_bytes(app, path, &bytes, Some(path.to_string()))?;
-    note_recent(app, path);
-    Ok(r)
-}
-
-/// File → New from Template…: a template (or any readable file) as a new untitled document. Without
-/// a path the open dialog starts in the Templates folder. On the web the browser's file picker
-/// opens it (`.vctemplate`, `.ait` and template files open untitled there too).
-pub fn new_from_template(app: &mut VectorcraftApp, path: Option<String>) -> Result<Value, String> {
-    let path = match path {
-        Some(p) => p,
-        None if app.services.open_async.is_some() => return open_dialog(app).map(|_| Value::Null),
-        None => {
-            let filters = std::iter::once(("Templates", TEMPLATE_EXTS)).chain(fileio::open_filters()).collect();
-            pick_open(app, &FilePick { folder: fileio::templates_dialog_folder(&app.session.prefs), filters, ..Default::default() })?
-        }
-    };
-    let bytes = read(app, &path)?;
-    let r = fileio::open_template(&mut app.session, &path, &bytes, Some(&path)).map_err(|e| e.to_string())?;
-    app.sync_views();
-    crate::dialogs::missing_links::after_open(app, &r);
-    Ok(r)
-}
-
-/// Web: download `bytes` under `path`'s file name; desktop: write them to `path`.
-pub(crate) fn write_to(services: &mut Services, path: &str, bytes: &[u8]) -> Result<(), String> {
-    if let Some(dl) = services.download.as_mut() {
-        dl(&fileio::file_name(path), bytes);
-        return Ok(());
-    }
-    services.write.as_mut().ok_or("no file writer")?(path, bytes)
-}
-
-/// The web saves by downloading: no save panel, no folders.
-pub(crate) fn is_web(app: &VectorcraftApp) -> bool {
-    app.services.download.is_some()
-}
-
-/// Write `bytes` to `path`, else to a file picked with `name` suggested next to the document (the
-/// web downloads them as `name`) → where they went.
-pub(crate) fn write_named(app: &mut VectorcraftApp, path: Option<String>, name: &str, bytes: &[u8]) -> Result<String, String> {
-    let path = match path {
-        Some(p) => p,
-        None => {
-            let (_, folder) = suggested(app, "");
-            pick_path(app, &FilePick { name: name.to_string(), folder, ..Default::default() })?
-        }
-    };
-    write_to(&mut app.services, &path, bytes)?;
-    Ok(path)
-}
-
-/// Where a file goes when no path was given: the suggested name on the web (a download), else the
-/// save panel's choice, given the suggested name's extension when it names no file type (a name
-/// typed without one).
-fn pick_path(app: &mut VectorcraftApp, pick: &FilePick) -> Result<String, String> {
-    if is_web(app) {
-        return Ok(pick.name.clone());
-    }
-    let picked = crate::picks::save(app, pick).ok_or("cancelled")?;
-    Ok(with_extension(&picked, &fileio::extension(&pick.name), |_| true))
-}
-
-/// `path` as typed in a save panel: kept when it ends in `ext` or its extension names a format
-/// `keeps` takes, else with `.ext` added.
-fn with_extension(path: &str, ext: &str, keeps: impl Fn(&Format) -> bool) -> String {
-    let has = fileio::extension(path);
-    if ext.is_empty() || has.eq_ignore_ascii_case(ext) || fileio::format_for_name(path).is_some_and(keeps) {
-        path.to_string()
-    } else {
-        format!("{path}.{ext}")
-    }
-}
-
-/// The active document's file name with extension `ext`, and its folder.
-fn suggested(app: &VectorcraftApp, ext: &str) -> (String, Option<String>) {
-    let st = app.session.active();
-    let t = st.map(|d| d.path.clone().unwrap_or_else(|| d.doc.title.clone())).unwrap_or_else(|| "Untitled".into());
-    let folder = st.and_then(|d| d.path.as_deref()).and_then(|p| std::path::Path::new(p).parent()).map(|p| p.to_string_lossy().to_string());
-    (format!("{}.{ext}", fileio::file_stem(&t)), folder.filter(|f| !f.is_empty()))
-}
-
-/// `path`, else one picked in a save panel (the web: the suggested name) for the active document
-/// with extension `ext`, filtered to that format when it is one.
-pub(crate) fn target_path(app: &mut VectorcraftApp, path: Option<String>, ext: &str) -> Result<String, String> {
-    if let Some(p) = path {
-        return Ok(p);
-    }
-    let (name, folder) = suggested(app, ext);
-    let filters = fileio::format(ext).map(|f| vec![(f.label, f.extensions)]).unwrap_or_default();
-    pick_path(app, &FilePick { name, folder, filters })
-}
-
-/// Keep the active document's saved view current before a save (native files reopen at it).
-pub fn remember_view(app: &mut VectorcraftApp) {
-    let Some(v) = app.view().copied().filter(|v| v.fitted) else { return };
-    if let Some(st) = app.session.active_mut() {
-        st.view = Some(SavedView { name: String::new(), center: v.center, zoom: v.zoom, rotation: v.rotation });
-    }
-}
-
-/// A path typed in a save panel: kept when its extension names a save format (the panel's file
-/// type), else `f`'s extension is added.
-fn with_save_extension(path: &str, f: &Format) -> String {
-    with_extension(path, f.extensions[0], |g| SAVE_FORMATS.contains(&g.id))
-}
-
-/// Write every file of an export (one per artboard, linked images) for the destination `path`.
-/// → the export's own files (without the linked images).
-fn write_encoded(write: Writer, doc: &vectorcraft_doc::Document, path: &str, enc: &fileio::Encoded) -> Result<Vec<String>, String> {
-    let named = enc.named(doc, path);
-    for (p, bytes) in &named {
-        write(p, bytes)?;
-    }
-    Ok(named.into_iter().take(enc.files.len()).map(|(p, _)| p).collect())
-}
-
-fn plan(app: &VectorcraftApp, mode: SaveMode, p: &Value) -> Result<SavePlan, String> {
-    fileio::save_plan(&app.session, mode, p).map_err(|e| e.to_string())
-}
-
-/// File → Save, Save As…, Save a Copy…, Save as Template… and the options dialogs' OK. `p` is the
-/// engine command's `{path?, format?, options?, svg?}`.
-///
-/// When no path is known, desktop asks with a save panel (one file type per save format) and the
-/// web opens the Save As dialog (file name and format). With `ask_options` and no options in `p`,
-/// a format picked that way that has options asks for them before anything is written (SVG
-/// Options, the Save PDF dialog, or the save options dialog: native and `.ai` files on Save As
-/// only), and so does Save As or Save a Copy to a given SVG path. → `{path, format, warnings…}` once written, or `{pending: <dialog kind>,
-/// path?}` while a dialog is open.
-pub fn save(app: &mut VectorcraftApp, mode: SaveMode, p: &Value, ask_options: bool) -> Result<Value, String> {
-    remember_view(app);
-    // Writing over the file the document was read from is asked about here, not refused.
-    let first = plan(app, mode, &acknowledged(p))?;
-    let ask = ask_options && !has_options(p);
-    if let Some(path) = first.path.clone() {
-        if let Some(r) = ask_before_losing(app, &path, save_command(mode), p) {
-            return Ok(r);
-        }
-        if ask && matches!(mode, SaveMode::SaveAs | SaveMode::Copy) && matches!(first.format.id, "svg" | "svgz") {
-            return ask_format_options(app, mode, first.format, &path);
-        }
-        return write_plan(app, first);
-    }
-    if is_web(app) && ask_options {
-        return Ok(open_options(app, mode.command(), first.format, &first.name, true));
-    }
-    let filters = match mode {
-        SaveMode::Template => vec![(first.format.label, first.format.extensions)],
-        _ => fileio::save_filters(first.format.id),
-    };
-    let picked = pick_path(app, &FilePick { name: first.name.clone(), folder: first.folder.clone(), filters })?;
-    // The picked file type wins over a `format` param.
-    let mut q = if p.is_object() { p.clone() } else { json!({}) };
-    if let Some(o) = q.as_object_mut() {
-        o.remove("format");
-        o.insert("path".into(), json!(with_save_extension(&picked, first.format)));
-    }
-    let chosen = plan(app, mode, &acknowledged(&q))?;
-    if let Some(r) = chosen.path.as_deref().and_then(|path| ask_before_losing(app, path, save_command(mode), &q)) {
-        return Ok(r);
-    }
-    if ask && asks_options(mode, chosen.format) {
-        let path = chosen.path.clone().unwrap_or_default();
-        return ask_format_options(app, mode, chosen.format, &path);
-    }
-    write_plan(app, chosen)
-}
-
-/// The UI command that runs a save in `mode`.
-fn save_command(mode: SaveMode) -> &'static str {
-    match mode {
-        SaveMode::Save => "file.save",
-        SaveMode::SaveAs => "file.saveAs",
-        SaveMode::Copy => "file.saveCopy",
-        SaveMode::Template => "file.saveAsTemplate",
-    }
-}
-
-/// `p` with `acknowledgeLoss: true`.
-fn acknowledged(p: &Value) -> Value {
-    let mut p = if p.is_object() { p.clone() } else { json!({}) };
-    p["acknowledgeLoss"] = json!(true);
-    p
-}
-
-/// Writing `path` over the file the active document was read from, when reading it left things
-/// out (hidden text, art or layers VectorCraft can't read yet): asks first, and OK runs `command`
-/// with `params` and `acknowledgeLoss` → `{pending}` while it asks, `None` when nothing is lost.
-fn ask_before_losing(app: &mut VectorcraftApp, path: &str, command: &str, params: &Value) -> Option<Value> {
-    let what = fileio::losses_summary(fileio::overwrite_losses(app.session.active()?, path, params)?);
-    let name = fileio::file_name(path);
-    let message = crate::i18n::fmt(tl!("Replace “{name}”, the file this document was opened from?"), &[("name", &name)]);
-    let detail = crate::i18n::fmt(
-        tl!("Opening it left out what VectorCraft can't read yet ({what}), so replacing it loses that for good. Save under another name to keep it."),
-        &[("what", &what)],
-    );
-    let mut params = acknowledged(params);
-    if command != "file.save" {
-        params["path"] = json!(path);
-    }
-    dialogs::confirm::ask(app, &message, &detail, command, params);
-    Some(json!({ "pending": dialogs::confirm::KIND }))
-}
-
-/// Does a save (`mode`) to a picked file of format `f` ask for its options first? Native and `.ai`
-/// files only on Save As (the options dialog after the save panel); Save, a Copy and templates
-/// reuse the remembered options or Use Compression.
-fn asks_options(mode: SaveMode, f: &Format) -> bool {
-    !f.options.is_empty()
-        && match f.id {
-            "vectorstrike" | "vectorcraft" | "ai" => mode == SaveMode::SaveAs,
-            "template" => false,
-            _ => true,
-        }
-}
-
-/// Does `p` give format options (`options`, `svg: {…}` or SVG options at its top level)?
-fn has_options(p: &Value) -> bool {
-    ["options", "svg"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) || fileio::svg_options(p).is_ok_and(|m| !m.is_empty())
-}
-
-/// Ask for format `f`'s options before a save (`mode`) to `path`: SVG Options for SVG, the Save
-/// PDF dialog for PDF, else the save options dialog. OK finishes the save.
-pub fn ask_format_options(app: &mut VectorcraftApp, mode: SaveMode, f: &Format, path: &str) -> Result<Value, String> {
-    match f.id {
-        "pdf" => ask_pdf_options(app, mode, path),
-        "svg" | "svgz" => {
-            let m = if mode == SaveMode::Copy { svg_options::Mode::SaveCopy } else { svg_options::Mode::Save };
-            svg_options::open(app, m, Some(path));
-            Ok(json!({ "pending": svg_options::KIND, "dialog": svg_options::KIND, "path": path }))
-        }
-        _ => Ok(open_options(app, mode.command(), f, path, false)),
-    }
-}
-
-/// A save as PDF asks with the Save PDF dialog, filled with the PDF options the document was last
-/// saved with; its OK finishes the save ([`save_pdf`]).
-pub fn ask_pdf_options(app: &mut VectorcraftApp, mode: SaveMode, path: &str) -> Result<Value, String> {
-    let mut p = Value::Object(plan(app, mode, &json!({ "path": path, "format": "pdf" }))?.options);
-    p["path"] = json!(path);
-    dialogs::open_save_pdf(app, &p)?;
-    let d = app.ui.dialog.as_mut().ok_or("the Save PDF dialog didn't open")?;
-    d.fields.insert("__save".into(), json!(mode.command()));
-    Ok(json!({ "pending": d.kind }))
-}
-
-/// The Save PDF dialog's OK during a save (`mode`): `params` are its `document.exportPdf` options
-/// and `path`.
-pub fn save_pdf(app: &mut VectorcraftApp, mode: SaveMode, mut params: Value) -> Result<Value, String> {
-    let path = params.as_object_mut().and_then(|o| o.remove("path"));
-    let view = params.get("viewAfterSaving").and_then(Value::as_bool).unwrap_or(false);
-    let r = save(app, mode, &json!({ "path": path, "format": "pdf", "options": params }), false)?;
-    if view && let Some(path) = r["path"].as_str() {
-        view_file(app, path);
-    }
-    Ok(r)
-}
-
-/// Open a written file in the system viewer (not on the web, which downloads it).
-fn view_file(app: &mut VectorcraftApp, path: &str) {
-    if !is_web(app) {
-        app.open_url(&file_url(path));
-    }
-}
-
-/// "Saved <path>", with the first of the result's warnings.
-pub(crate) fn report_saved(app: &mut VectorcraftApp, path: &str, r: &Value) {
-    let warnings: Vec<&str> = r["warnings"].as_array().map(|w| w.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
-    app.status(match warnings.first() {
-        Some(first) => format!("Saved {path} with {} note(s): {first}", warnings.len()),
-        None => format!("Saved {path}"),
-    });
-}
-
-/// Write a planned save through the services and report it in the status bar.
-/// With Background Save on, the file is encoded and written from a snapshot off the UI thread
-/// ([`background`]): this returns `{path, background: true, status}` at once, and the document
-/// takes the file (and counts as saved, as of the snapshot) once it is written.
-fn write_plan(app: &mut VectorcraftApp, plan: SavePlan) -> Result<Value, String> {
-    let uid = app.session.active().ok_or("no document")?.uid;
-    // Saves of one document finish in order.
-    if app.background.busy_with(uid) {
-        background::wait_all(app);
-    }
-    let job = fileio::save_job(&mut app.session, plan).map_err(|e| e.to_string())?;
-    let (retargets, target) = (job.plan().retargets(), job.plan().path.clone());
-    let label = match &target {
-        Some(path) => format!("Saving {}", fileio::file_name(path)),
-        None => "Saving".into(),
-    };
-    // Without a path the bytes come back to the caller: nothing to do in the background.
-    let enabled = app.session.prefs.background_save && target.is_some();
-    // The work writes the file; the copy makes it the document's own afterwards.
-    let done = job.clone();
-    let work = move |write: Writer| job.write(|p, b| write(p, b).map_err(EngineError::Other)).map_err(|e| e.to_string());
-    let then = move |app: &mut VectorcraftApp, r: Result<Value, String>| {
-        let r = r?;
-        // The document may have closed meanwhile: the file is written all the same.
-        done.complete(&mut app.session, uid);
-        let path = r["path"].as_str().unwrap_or_default().to_string();
-        if retargets {
-            note_recent(app, &path);
-        }
-        report_saved(app, &path, &r);
-        Ok(r)
-    };
-    let mut r = background::run(app, enabled, label, Some(uid), work, then)?;
-    if let Some(path) = target.filter(|_| r.get("path").is_none()) {
-        r["path"] = json!(path);
-    }
-    Ok(r)
-}
-
-/// Open the save options dialog of format `f` before writing `path`: `action` is the save command
-/// it finishes, and `pick` (the web's Save As) also names the file and chooses the format.
-fn open_options(app: &mut VectorcraftApp, action: &str, f: &Format, path: &str, pick: bool) -> Value {
-    let mut fields = dialogs::save_options::option_values(app, f);
-    fields.insert("__action".into(), json!(action));
-    fields.insert("__pick".into(), json!(pick));
-    fields.insert("path".into(), json!(path));
-    fields.insert("format".into(), json!(f.id));
-    app.ui.dialog = Some(Dialog { kind: dialogs::save_options::KIND.into(), fields });
-    json!({ "pending": dialogs::save_options::KIND })
-}
-
-/// The most recent files remembered: Preferences → File Handling → Number of Recent Files to Display
-/// shows 0 to this many of them.
-pub const MAX_RECENT_FILES: usize = 30;
-
-/// Put `path` at the top of File → Open Recent Files.
-pub fn note_recent(app: &mut VectorcraftApp, path: &str) {
-    let r = &mut app.ui.recent_files;
-    r.retain(|p| p != path);
-    r.insert(0, path.to_string());
-    r.truncate(MAX_RECENT_FILES);
-}
-
-/// The recent files File → Open Recent Files lists.
-pub fn recent_files(app: &VectorcraftApp) -> &[String] {
-    let r = &app.ui.recent_files;
-    &r[..r.len().min(app.session.prefs.recent_files_count as usize)]
-}
-
-/// Export the active document in `format` (default: the path's extension, else PNG) with the
-/// `document.export` options in `params` (artboard, range, useArtboards, selectedOnly, ppi, SVG
-/// options…): every file it writes (one per artboard, linked images) goes next to `path`. The
-/// document keeps its path. → `{path, warnings, files?}` (`files`: every file when there are
-/// several).
-pub fn export(app: &mut VectorcraftApp, format: Option<&str>, path: Option<String>, params: &Value) -> Result<Value, String> {
-    let f = fileio::writable_format(format, path.as_deref())?;
-    let st = app.session.active().ok_or("no document")?;
-    let doc = match fileio::export_source(st, params).map_err(|e| e.to_string())? {
-        std::borrow::Cow::Borrowed(_) => st.doc.clone(),
-        std::borrow::Cow::Owned(d) => std::sync::Arc::new(d),
-    };
-    let path = target_path(app, path, f.extensions[0])?;
-    let mut again = params.clone();
-    if let Some(o) = again.as_object_mut() {
-        o.insert("format".into(), json!(f.id));
-    }
-    if let Some(r) = ask_before_losing(app, &path, "file.exportAs", &again) {
-        return Ok(r);
-    }
-    // An SVG given a .svgz name is written compressed.
-    let f = match fileio::format_for_name(&path) {
-        Some(z) if f.id == "svg" && z.id == "svgz" => z,
-        _ => f,
-    };
-    // Background Export: encoded and written from this snapshot while editing goes on.
-    let label = format!("Exporting {}", fileio::file_name(&path));
-    let (params, target) = (params.clone(), path.clone());
-    let work = move |write: Writer| {
-        let enc = fileio::encode_all(&doc, f.id, &params).map_err(|e| e.to_string())?;
-        let files = write_encoded(write, &doc, &path, &enc)?;
-        let mut out = json!({ "path": files.first().unwrap_or(&path), "warnings": enc.warnings });
-        if files.len() > 1 {
-            out["files"] = json!(files);
-        }
-        Ok(out)
-    };
-    let enabled = app.session.prefs.background_export;
-    let mut r = background::run(app, enabled, label, None, work, |app, r| {
-        let r = r?;
-        let what = match r["files"].as_array() {
-            Some(files) => format!("{} files", files.len()),
-            None => r["path"].as_str().unwrap_or_default().to_string(),
-        };
-        let warnings: Vec<&str> = r["warnings"].as_array().map(|w| w.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
-        app.status(match warnings.first() {
-            Some(first) => format!("Exported {what} with {} note(s): {first}", warnings.len()),
-            None => format!("Exported {what}"),
-        });
-        Ok(r)
-    })?;
-    if r.get("path").is_none() {
-        r["path"] = json!(target);
-    }
-    Ok(r)
-}
-
-/// Run an engine command that returns `{dataBase64}` and write the bytes to a picked path
-/// (Export Selection, Save as Template).
-pub fn save_command_output(app: &mut VectorcraftApp, id: &str, ext: &str, params: Value) -> Result<String, String> {
-    let (path, _) = run_to_file(app, id, ext, params)?;
-    app.status(format!("Saved {path}"));
-    Ok(path)
-}
-
-/// Run an engine command that returns `{data}` or `{dataBase64}` and write the bytes to a file
-/// picked with file name `name` suggested next to the document (the web downloads them as `name`)
-/// → where they went.
-pub(crate) fn save_command_output_named(app: &mut VectorcraftApp, id: &str, name: &str, params: Value) -> Result<String, String> {
-    let mut v = app.session.execute(id, &params).map_err(|e| e.to_string())?;
-    let bytes = take_output(&mut v)?;
-    let path = write_named(app, None, name, &bytes)?;
-    app.status(format!("Saved {path}"));
-    Ok(path)
-}
-
-/// The bytes a command returned, taken out of its result `v`, which keeps the rest: binary output
-/// comes as base64, text (swatch libraries) as is.
-fn take_output(v: &mut Value) -> Result<Vec<u8>, String> {
-    let o = v.as_object_mut().ok_or("no data")?;
-    let bytes = match (o.remove("dataBase64"), o.remove("data")) {
-        (Some(Value::String(b64)), _) => vectorcraft_format::base64_decode(&b64),
-        (_, Some(Value::String(text))) => Some(text.into_bytes()),
-        _ => None,
-    };
-    bytes.ok_or_else(|| "no data".into())
-}
-
-/// Run an engine command that returns `{dataBase64}` without its `path` and write the bytes to
-/// that path (else a picked or suggested name) → (path, the command's result without the data).
-/// The command runs before a path is asked for, so bad params never open a save dialog, except
-/// for Export Selection without a `format`, which takes it from the picked path.
-pub(crate) fn run_to_file(app: &mut VectorcraftApp, id: &str, ext: &str, mut params: Value) -> Result<(String, Value), String> {
-    let mut path = params.as_object_mut().and_then(|o| o.remove("path")).and_then(|p| p.as_str().map(str::to_string));
-    if let Some(o) = params.as_object_mut()
-        && o.get("format").is_none()
-        && id == "document.exportSelection"
-    {
-        let picked = target_path(app, path, ext)?;
-        let e = Some(fileio::extension(&picked)).filter(|e| !e.is_empty()).unwrap_or_else(|| ext.into());
-        o.insert("format".into(), serde_json::json!(e));
-        path = Some(picked);
-    }
-    let mut v = app.session.execute(id, &params).map_err(|e| e.to_string())?;
-    let bytes = take_output(&mut v)?;
-    let path = match path {
-        Some(p) => p,
-        None => target_path(app, None, ext)?,
-    };
-    write_to(&mut app.services, &path, &bytes)?;
-    Ok((path, v))
-}
-
-/// File → Save as PDF: `document.exportPdf` with `params` (the Save PDF dialog's options), written
-/// to `path` (else a picked or suggested name) → `{path, bytes, warnings}`. With
-/// `viewAfterSaving`, the written file opens in the system viewer (not on the web, which
-/// downloads it).
-pub fn export_pdf(app: &mut VectorcraftApp, params: Value) -> Result<Value, String> {
-    let view = params.get("viewAfterSaving").and_then(Value::as_bool).unwrap_or(false);
-    let (path, mut v) = run_to_file(app, "document.exportPdf", "pdf", params)?;
-    if view {
-        view_file(app, &path);
-    }
-    report_saved(app, &path, &v);
-    v["path"] = Value::String(path);
-    Ok(v)
-}
-
-/// `path` as an absolute `file://` URL for the system opener (bytes other than letters, digits and
-/// `/-._~:` percent-encoded).
-pub(crate) fn file_url(path: &str) -> String {
-    let abs = std::path::absolute(path).map_or_else(|_| path.to_string(), |p| p.to_string_lossy().into_owned());
-    let abs = abs.replace('\\', "/");
-    let mut url = String::from(if abs.starts_with('/') { "file://" } else { "file:///" });
-    for b in abs.bytes() {
-        if b.is_ascii_alphanumeric() || b"/-._~:".contains(&b) {
-            url.push(char::from(b));
-        } else {
-            url.push_str(&format!("%{b:02X}"));
-        }
-    }
-    url
-}
-
-/// File → Revert: ask first; OK runs `file.revert` with `confirmed`, which goes to the engine.
-pub fn ask_revert(app: &mut VectorcraftApp) -> Result<Value, String> {
-    let c = vectorcraft_engine::find_command("file.revert").ok_or("no revert command")?;
-    (c.enabled)(&app.session)?;
-    let name = app.session.active().map(|d| d.title()).unwrap_or_default();
-    let message = crate::i18n::fmt(tl!("Revert to the saved version of “{name}”?"), &[("name", &name)]);
-    dialogs::confirm::ask(app, &message, tl!("Changes made since it was last saved will be lost."), "file.revert", json!({ "confirmed": true }));
-    Ok(json!({ "pending": dialogs::confirm::KIND }))
-}
-
-/// File → Show in Folder: the document's file in the system file manager.
-pub fn reveal(app: &mut VectorcraftApp) -> Result<Value, String> {
-    let path = app.session.active().and_then(|d| d.path.clone()).ok_or("the document has never been saved")?;
-    reveal_path(app, &path)?;
-    Ok(json!({ "path": path }))
-}
-
-/// Show the file at `path` in the system file manager (desktop).
-pub(crate) fn reveal_path(app: &mut VectorcraftApp, path: &str) -> Result<(), String> {
-    app.services.reveal.as_mut().ok_or("no file manager here")?(path)
-}
-
-/// Open `path` (a file or a folder) in the system's default app for it (desktop).
-pub(crate) fn open_in_app(app: &mut VectorcraftApp, path: &str) -> Result<(), String> {
-    app.services.open_file.as_mut().ok_or("no app to open files here")?(path)
-}
-
-/// File → Export for Screens with `document.exportForScreens` params: the files go into `folder`;
-/// without one the web downloads them (the ZIP, or each file) and the other frontends get them
-/// back as base64. With `openLocation`, the file manager shows the first file written.
-pub fn export_for_screens(app: &mut VectorcraftApp, params: Value) -> Result<Value, String> {
-    export_files(app, "document.exportForScreens", params)
-}
-
-/// [`export_for_screens`] through command `id` (`document.exportForScreens` or `assets.export`).
-pub(crate) fn export_files(app: &mut VectorcraftApp, id: &str, params: Value) -> Result<Value, String> {
-    let open_location = params.get("openLocation").and_then(Value::as_bool).unwrap_or(false);
-    let folder = params.get("folder").and_then(Value::as_str).unwrap_or_default().to_string();
-    let r = app.run(id, params)?;
-    let count = r["files"].as_array().map_or(0, Vec::len);
-    // Files that came back as bytes: (name, base64).
-    let returned: Vec<(&str, &str)> = match r["dataBase64"].as_str() {
-        Some(zip) => vec![(r["name"].as_str().unwrap_or("Export.zip"), zip)],
-        None => {
-            r["files"].as_array().into_iter().flatten().filter_map(|f| Some((f.get("name")?.as_str()?, f.get("dataBase64")?.as_str()?))).collect()
-        }
-    };
-    if returned.is_empty() {
-        let first = r["path"].as_str().or_else(|| r["files"][0].as_str());
-        let mut status = format!("Exported {count} file(s) to {folder}");
-        if open_location
-            && let Some(first) = first
-            && let Err(e) = reveal_path(app, first)
-        {
-            status = format!("{status} ({e})");
-        }
-        app.status(status);
-    } else if let Some(download) = app.services.download.as_mut() {
-        for (name, data) in &returned {
-            let bytes = vectorcraft_format::base64_decode(data).ok_or("the export returned unreadable data")?;
-            download(name, &bytes);
-        }
-        let what = match returned.as_slice() {
-            [(name, _)] => (*name).to_string(),
-            files => format!("{} files", files.len()),
-        };
-        app.status(format!("Downloaded {what}"));
-    }
-    Ok(r)
-}
-
-/// Place a file's bytes (no path, so embedded) centred in the view: `file.place`.
-pub fn place_bytes(app: &mut VectorcraftApp, name: &str, bytes: &[u8]) -> Result<(), String> {
-    crate::place::run(app, &serde_json::json!({ "name": name, "dataBase64": vectorcraft_format::base64_encode(bytes) })).map(|_| ())
+/// Test the exact suggested stem, date shape and extension without a second clock read.
+#[cfg(test)]
+pub(crate) fn has_dated_settings_filename(name: &str, stem: &str, extension: &str) -> bool {
+    name.strip_prefix(stem).and_then(|tail| tail.strip_prefix(' ')).and_then(|tail| tail.strip_suffix(&format!(".{extension}"))).is_some_and(|date| {
+        date.len() == 10 && date.bytes().enumerate().all(|(i, byte)| if i == 4 || i == 7 { byte == b'-' } else { byte.is_ascii_digit() })
+    })
 }
 
 #[cfg(test)]
@@ -701,9 +83,19 @@ mod tests {
 
     use super::*;
     use crate::Services;
+    use crate::tests::picks::{open_dialogs, poll, scripted};
     use vectorcraft_doc::NodeKind;
 
     type Written = Rc<RefCell<Vec<(String, Vec<u8>)>>>;
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn settings_export_names_include_the_current_date() {
+        let before = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let name = dated_settings_filename("VectorCraft Preferences", "json");
+        let after = chrono::Local::now().format("%Y-%m-%d").to_string();
+        assert!(name == format!("VectorCraft Preferences {before}.json") || name == format!("VectorCraft Preferences {after}.json"));
+    }
 
     /// An app whose writer records what it is given.
     fn app() -> (VectorcraftApp, Written) {
@@ -716,7 +108,22 @@ mod tests {
             })),
             ..Default::default()
         };
-        (VectorcraftApp::new(Session::new(), services), written)
+        (windowed(services), written)
+    }
+
+    /// An app with `services` and a window context, where its dialogs open.
+    fn windowed(services: Services) -> VectorcraftApp {
+        crate::testing::windowed(VectorcraftApp::new(Session::new(), services))
+    }
+
+    /// The message dialog open on the host, closed as its Close button closes it: its message and detail.
+    fn told(app: &mut VectorcraftApp) -> Option<(String, String)> {
+        let m = dialogs::confirm::open_message(app)?;
+        let ctx = app.ui_ctx.clone()?;
+        let id = open_dialogs(app).into_iter().rfind(|d| d.key.as_deref() == Some(dialogs::confirm::MESSAGE))?.id;
+        app.dialogs()?.with(|h| h.cancel_by_id(&ctx, id));
+        dialogs::host::pump(app, &ctx);
+        Some(m)
     }
 
     /// #861: a file the user opens that can't be opened is reported in a dialog they close, not
@@ -726,15 +133,304 @@ mod tests {
         let (mut app, _) = app();
         app.services.read = Some(Box::new(|_: &str| Err("no such file".into())));
         assert!(open_reporting(&mut app, "/docs/gone.ai").is_err());
-        let d = app.ui.dialog.take().expect("a dialog says so");
-        assert_eq!(
-            (d.kind.as_str(), d.str("message"), d.str("detail")),
-            (dialogs::confirm::MESSAGE, "Can't open “gone.ai”.".to_string(), "no such file".to_string())
-        );
+        assert_eq!(told(&mut app), Some(("Can't open “gone.ai”.".to_string(), "no such file".to_string())), "a dialog says so");
         assert!(app.ui.status.contains("gone.ai"));
         // An agent's `file.open {path}` gets the error back and no dialog.
         assert!(app.run("file.open", json!({"path": "/docs/gone.ai"})).is_err());
-        assert!(app.ui.dialog.is_none());
+        assert!(open_dialogs(&app).is_empty());
+    }
+
+    /// A file opened with a note about its page first and a note that its layers weren't read
+    /// second: the status bar names the layers note, counts both, and keeps both, the layers note
+    /// first, for its hover. Two notes of what was left out keep the order the import gave them,
+    /// and an open without notes leaves the message and the notes an earlier open left.
+    #[test]
+    fn an_open_names_the_note_of_what_was_left_out_first() {
+        use vectorcraft_testkit::ai;
+        let (mut app, _) = app();
+        let damaged = b"%AI12_CompressedData not zlib";
+        let notes = notes_of;
+        let pdf = ai::pdf(damaged, "0 g 150 20 100 60 re f");
+        let r = open_bytes(&mut app, "damaged.pdf", &pdf, None).unwrap();
+        let [page, layers] = &notes(&r)[..] else { panic!("two notes: {r}") };
+        assert!(layers.contains("layers weren't read") && !page.contains("layers weren't read"), "{r}");
+        assert_eq!(app.ui.status, opened_with_notes(2, layers));
+        assert_eq!(app.ui.status_notes, Some((app.ui.status.clone(), vec![layers.clone(), page.clone()])));
+
+        let r = open_bytes(&mut app, "damaged.ai", &ai::ai(damaged, ai::page_pdf()), None).unwrap();
+        let both = notes(&r);
+        assert_eq!(both.len(), 2, "{r}");
+        assert_eq!(app.ui.status, opened_with_notes(2, &both[0]));
+        assert_eq!(app.ui.status_notes, Some((app.ui.status.clone(), both)));
+
+        let r = open_document(&mut app, "page.pdf", &pdf, None, &json!({"editingData": false})).unwrap();
+        let [only] = &notes(&r)[..] else { panic!("one note: {r}") };
+        assert_eq!(app.ui.status, opened_with_notes(1, only));
+        assert_eq!(app.ui.status_notes, Some((app.ui.status.clone(), vec![only.clone()])));
+
+        let clean = br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="10" height="10"/></svg>"#;
+        open_bytes(&mut app, "damaged.pdf", &pdf, None).unwrap();
+        let shown = (app.ui.status.clone(), app.ui.status_notes.clone());
+        let r = open_bytes(&mut app, "clean.svg", clean, None).unwrap();
+        assert_eq!(r["warnings"], json!([]), "{r}");
+        assert_eq!((app.ui.status.clone(), app.ui.status_notes.clone()), shown);
+    }
+
+    /// A file opened with two notes and a modified linked file while Update Links doesn't ask: the
+    /// status bar shows the line about the linked file, then counts the notes and names the first
+    /// of what was left out, and keeps both notes, in that order, for its hover.
+    #[test]
+    fn an_open_with_modified_links_keeps_link_notice_and_import_notes_reachable() {
+        let (mut app, _) = app();
+        let pdf = vectorcraft_testkit::ai::pdf(b"%AI12_CompressedData not zlib", "0 g 150 20 100 60 re f");
+        let r = open_bytes(&mut app, "damaged.pdf", &pdf, None).unwrap();
+        let [page, layers] = &notes_of(&r)[..] else { panic!("two notes: {r}") };
+        app.session.prefs.update_links = "manually".into();
+        let mut linked = r.clone();
+        linked["modifiedLinks"] = json!([{ "ids": [1] }]);
+        opened(&mut app, &linked);
+        let notice = dialogs::missing_links::changed_on_disk_status(1);
+        assert_eq!(app.ui.status, opened_after_notice(&notice, 2, layers));
+        assert!(app.ui.status.starts_with(&notice) && app.ui.status.ends_with(&opened_with_notes(2, layers)), "{}", app.ui.status);
+        assert_eq!(app.ui.status_notes, Some((app.ui.status.clone(), vec![layers.clone(), page.clone()])));
+        assert!(open_dialogs(&app).is_empty());
+    }
+
+    /// File › New from Template… shows the notes of the file it opens, as File › Open does.
+    #[test]
+    fn new_from_template_preserves_open_warnings() {
+        let (mut app, _) = app();
+        let pdf = vectorcraft_testkit::ai::pdf(b"%AI12_CompressedData not zlib", "0 g 150 20 100 60 re f");
+        app.services.read = Some(Box::new(move |_: &str| Ok(pdf.clone())));
+        let r = new_from_template(&mut app, Some("/templates/damaged.pdf".into())).unwrap();
+        let [page, layers] = &notes_of(&r)[..] else { panic!("two notes: {r}") };
+        assert_eq!(app.ui.status, opened_with_notes(2, layers));
+        assert_eq!(app.ui.status_notes, Some((app.ui.status.clone(), vec![layers.clone(), page.clone()])));
+    }
+
+    #[test]
+    fn new_from_template_bytes_show_open_warnings() {
+        let (mut app, _) = app();
+        let pdf = vectorcraft_testkit::ai::pdf(b"%AI12_CompressedData not zlib", "0 g 150 20 100 60 re f");
+        let params = json!({"name": "damaged.pdf", "dataBase64": vectorcraft_format::base64_encode(&pdf)});
+        for command in ["file.newFromTemplate", "document.open"] {
+            app.status("Before Open");
+            let reply = app.run(command, params.clone()).unwrap();
+            let warnings = notes_of(&reply);
+            assert!(warnings.iter().any(|note| note.contains("layers weren't read")), "{reply}");
+            assert!(warnings.iter().all(|note| app.ui.status.contains(note)), "{}", app.ui.status);
+        }
+    }
+
+    /// A save and an export with several notes: the status bar names the first, counts them, and
+    /// keeps every one of them, in the reply's order, for its hover. A save without notes keeps
+    /// none.
+    #[test]
+    fn a_save_and_an_export_keep_every_note_for_the_hover() {
+        let (mut app, _) = app();
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        let r = app.run("file.save", json!({"path": "/out/a.svg", "compress": true})).unwrap();
+        let notes = notes_of(&r);
+        assert_eq!(notes.len(), 2, "{r}");
+        assert!(notes[0].starts_with("SVG keeps the artwork but not everything"), "{r}");
+        assert_eq!(app.ui.status, saved_status("/out/a.svg", &r));
+        assert!(app.ui.status.contains("with 2 notes"), "{}", app.ui.status);
+        assert_eq!(app.ui.status_notes, Some((app.ui.status.clone(), notes)));
+
+        app.run("file.save", json!({"path": "/out/b.vectorcraft"})).unwrap();
+        assert_eq!((app.ui.status.as_str(), &app.ui.status_notes), ("Saved /out/b.vectorcraft", &None));
+
+        // A PDF export of a knockout group whose soft masks would draw a brushed stroke, and of type
+        // in a font that isn't installed.
+        app.run("text.create", json!({"x": 5, "y": 20, "text": "Ab", "font": "Nonexistent Sans Probe"})).unwrap();
+        let lower = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap()["id"].clone();
+        let upper = app.run("shape.rectangle", json!({"x": 25, "y": 15, "width": 30, "height": 20})).unwrap()["id"].clone();
+        app.run("brush.apply", json!({"ids": [upper], "name": "3 pt. Round"})).unwrap();
+        app.run("object.setProps", json!({"ids": [lower, upper], "opacity": 50, "knockoutShape": true})).unwrap();
+        app.run("select.set", json!({"ids": [lower, upper]})).unwrap();
+        app.run("object.group", json!({})).unwrap();
+        app.run("transparency.set", json!({"knockout": "on"})).unwrap();
+        let r = export(&mut app, Some("pdf"), Some("/out/c.pdf".into()), &json!({})).unwrap();
+        let notes = notes_of(&r);
+        assert_eq!(notes.len(), 2, "{r}");
+        assert!(notes.iter().any(|n| n.contains("brushed strokes")), "{r}");
+        assert_eq!(app.ui.status, exported_with_notes("/out/c.pdf", notes.len(), &notes[0]));
+        assert_eq!(app.ui.status_notes, Some((app.ui.status.clone(), notes)));
+    }
+
+    /// An export whose encoder notes what an option left out (the fill hatches that
+    /// `includeHatches: false` leaves out of a DXF drawing) and what the file loses (a see-through
+    /// rectangle that DXF 2000 writes opaque): the status bar names what the file loses, and the
+    /// hover lists the option's note last.
+    #[test]
+    fn an_export_names_what_the_file_loses_before_a_note_on_the_options() {
+        let (mut app, _) = app();
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap();
+        app.run("object.setProps", json!({"opacity": 50})).unwrap();
+        let r = export(&mut app, Some("dxf"), Some("/out/d.dxf".into()), &json!({"version": "2000", "includeHatches": false})).unwrap();
+        let notes = notes_of(&r);
+        let Some((option, losses)) = notes.split_last() else { panic!("no notes: {r}") };
+        assert!(option.starts_with("fill hatches are left out"), "{r}");
+        assert!(losses.iter().any(|n| n.starts_with("transparency needs DXF 2004")), "{r}");
+        assert!(!losses.iter().any(|n| n.starts_with("fill hatches")), "{r}");
+        assert_eq!(app.ui.status, exported_with_notes("/out/d.dxf", notes.len(), &notes[0]));
+        assert_eq!(app.ui.status_notes, Some((app.ui.status.clone(), notes)));
+    }
+
+    /// #1685: a save or an export that can't write its file says so in a dialog that names the
+    /// file and the reason and stays until it is closed; the document stays modified and keeps
+    /// the file it had. An agent's request only gets the error, and a message that arrives while
+    /// another dialog is open waits for it to close.
+    #[test]
+    fn a_save_that_cannot_write_is_reported_in_a_dialog_that_stays() {
+        let refuse: crate::WriteFn = Box::new(|p: &str, _: &[u8]| Err(format!("{p}: Access is denied. (os error 5)")));
+        let mut app = windowed(Services { write: Some(refuse), ..Default::default() });
+        app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap();
+        let unsaved = |app: &VectorcraftApp| {
+            let st = app.session.doc().unwrap();
+            (st.is_dirty(), st.path.clone())
+        };
+        for (command, path, message) in [
+            ("file.save", "/docs/Poster.vectorcraft", "Can't save “Poster.vectorcraft”."),
+            ("file.saveAs", "/docs/Poster.vectorcraft", "Can't save “Poster.vectorcraft”."),
+            ("file.saveCopy", "/docs/Copy.vectorcraft", "Can't save “Copy.vectorcraft”."),
+            ("file.exportAs", "/docs/Poster.png", "Can't export “Poster.png”."),
+            ("file.export.pdf", "/docs/Poster.pdf", "Can't save “Poster.pdf”."),
+        ] {
+            let e = app.run(command, json!({"path": path})).unwrap_err();
+            assert!(e.contains("Access is denied"), "{command}: {e}");
+            let (told_message, detail) = told(&mut app).unwrap_or_else(|| panic!("{command}: a dialog says so"));
+            assert_eq!(told_message, message, "{command}");
+            assert_eq!(detail, format!("{path}: Access is denied. (os error 5)"), "{command}");
+            assert_eq!(unsaved(&app), (true, None), "{command}");
+        }
+        // An agent waiting on its request gets the error as its reply, and no dialog.
+        app.ui.answering_control = true;
+        assert!(app.run("file.save", json!({"path": "/docs/Poster.vectorcraft"})).is_err());
+        app.ui.answering_control = false;
+        assert!(open_dialogs(&app).is_empty() && app.told.0.is_empty());
+        // Under another dialog (a background save that fails later) the message waits its turn,
+        // once, and is drawn when that dialog is closed.
+        dialogs::confirm::ask(&mut app, "Delete the swatch?", "", "edit.undo", json!({}));
+        for _ in 0..2 {
+            report_write_error(&mut app, false, "/docs/Poster.vectorcraft", "the disk is full");
+        }
+        assert_eq!((open_dialogs(&app).is_empty(), app.told.0.len()), (false, 1));
+        let ctx = app.ui_ctx.clone().expect("a window context");
+        let question = open_dialogs(&app).last().map(|d| d.id).expect("the question is open");
+        app.dialogs().expect("the window's dialog host").with(|h| h.cancel_by_id(&ctx, question));
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| crate::tests::picks::dialogs(&mut app, ui));
+            out.textures_delta.clear();
+        }
+        assert_eq!(told(&mut app), Some(("Can't save “Poster.vectorcraft”.".to_string(), "the disk is full".to_string())), "the message is shown");
+        assert!(app.told.0.is_empty());
+    }
+
+    /// #1693: a browser download that can't be started is a failed save: the document stays
+    /// modified and without a file, and Save Changes doesn't close it.
+    #[test]
+    fn a_download_that_cannot_start_leaves_the_document_unsaved_and_open() {
+        let started = Rc::new(RefCell::new(false));
+        let ok = started.clone();
+        let download: crate::DownloadFn =
+            Box::new(move |_: &str, _: &[u8]| if *ok.borrow() { Ok(()) } else { Err("the browser refused the download".into()) });
+        let mut app = windowed(Services { download: Some(download), ..Default::default() });
+        app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap();
+        let unsaved = |app: &VectorcraftApp| {
+            let st = app.session.doc().unwrap();
+            (st.is_dirty(), st.path.clone())
+        };
+        let e = save(&mut app, SaveMode::Save, &json!({"path": "Poster.vectorcraft"}), false).unwrap_err();
+        assert!(e.contains("the browser refused the download"), "{e}");
+        assert_eq!(unsaved(&app), (true, None));
+        // Save Changes › Save: not saved, so not closed.
+        let i = app.session.active_index().unwrap();
+        app.session.doc_mut().unwrap().path = Some("Poster.vectorcraft".into());
+        let ctx = app.ui_ctx.clone().expect("a window context");
+        crate::unsaved::close(&mut app, i).unwrap();
+        let question = open_dialogs(&app).last().map(|d| d.id).expect("Save Changes asks");
+        crate::tests::picks::answer_dialog(&mut app, question, &[("choice", json!("save"))], true);
+        crate::unsaved::pump(&mut app, &ctx);
+        assert!(app.ui.status.contains("the browser refused the download"), "{}", app.ui.status);
+        assert_eq!((app.session.documents().len(), app.session.doc().unwrap().is_dirty()), (1, true));
+        // Once the download starts, the save counts.
+        *started.borrow_mut() = true;
+        save(&mut app, SaveMode::Save, &json!({}), false).unwrap();
+        assert!(!app.session.doc().unwrap().is_dirty());
+    }
+
+    /// A `.ai` file saved from the app names the view's active artboard as its active one, in
+    /// the editing copy other apps read.
+    #[test]
+    fn a_saved_ai_file_names_the_views_active_artboard() {
+        let (mut app, written) = app();
+        app.run("file.new", json!({"width": 60, "height": 40, "artboards": 3})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        app.sync_views();
+        let opts = fileio::LoadOptions { native: false, ..Default::default() };
+        for artboard in [2, 0] {
+            if let Some(v) = app.view_mut() {
+                v.artboard = artboard;
+            }
+            save(&mut app, SaveMode::Copy, &json!({"path": "Art.ai"}), false).unwrap();
+            let bytes = written.borrow_mut().pop().map(|(_, b)| b).unwrap();
+            let l = fileio::load_with("Art.ai", &bytes, &opts).unwrap();
+            assert!(l.editing_data && !l.restored, "{:?}", l.warnings);
+            let active = l.doc.opened_artboard.and_then(|id| l.doc.artboards.iter().position(|a| a.id == id)).unwrap_or(0);
+            assert_eq!(active, artboard);
+        }
+    }
+
+    /// A `.ai` file a command exports names the view's active artboard as its active one: an
+    /// index past the last artboard names the last, as the Artboards panel shows it.
+    #[test]
+    fn an_exported_ai_file_names_the_views_active_artboard() {
+        let (mut app, _) = app();
+        app.run("file.new", json!({"width": 60, "height": 40, "artboards": 3})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        app.sync_views();
+        let opts = fileio::LoadOptions { native: false, ..Default::default() };
+        for (artboard, active) in [(1, 1), (99, 2)] {
+            if let Some(v) = app.view_mut() {
+                v.artboard = artboard;
+            }
+            let out = app.run("document.serialize", json!({"format": "ai"})).unwrap();
+            let bytes = vectorcraft_format::base64_decode(out["dataBase64"].as_str().unwrap()).unwrap();
+            let l = fileio::load_with("Art.ai", &bytes, &opts).unwrap();
+            assert!(l.editing_data && !l.restored, "{:?}", l.warnings);
+            assert_eq!(l.doc.opened_artboard.and_then(|id| l.doc.artboards.iter().position(|a| a.id == id)), Some(active), "{artboard}");
+        }
+    }
+
+    /// A `.ai` file exported to a path (File › Export As, its dialog, a control request) names the
+    /// view's active artboard as its active one, and the open document is unchanged.
+    #[test]
+    fn an_ai_file_exported_to_a_path_names_the_views_active_artboard() {
+        let (mut app, written) = app();
+        app.run("file.new", json!({"width": 60, "height": 40, "artboards": 3})).unwrap();
+        app.sync_views();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        let opts = fileio::LoadOptions { native: false, ..Default::default() };
+        let active = |app: &VectorcraftApp| {
+            let bytes = written.borrow_mut().pop().map(|(_, b)| b).unwrap();
+            let l = fileio::load_with("Art.ai", &bytes, &opts).unwrap();
+            assert!(l.editing_data && !l.restored, "{:?}", l.warnings);
+            assert_eq!(app.session.doc().unwrap().doc.opened_artboard, None, "the document is unchanged");
+            l.doc.opened_artboard.and_then(|id| l.doc.artboards.iter().position(|a| a.id == id))
+        };
+        for artboard in [2, 1] {
+            if let Some(v) = app.view_mut() {
+                v.artboard = artboard;
+            }
+            app.run("file.exportAs", json!({"format": "ai", "path": "Art.ai"})).unwrap();
+            assert_eq!(active(&app), Some(artboard), "File › Export As");
+            export(&mut app, Some("ai"), Some("Art.ai".into()), &json!({})).unwrap();
+            assert_eq!(active(&app), Some(artboard), "the Export As dialog");
+        }
     }
 
     fn bytes_of(app: &mut VectorcraftApp, cmd: &str, p: Value) -> Vec<u8> {
@@ -790,7 +486,7 @@ mod tests {
         assert!(vectorcraft_format::sniff(&w[1].1));
         assert_eq!(app.session.active().unwrap().path.as_deref(), Some("/tmp/doc.vectorcraft"));
         drop(w);
-        assert!(export(&mut app, None, Some("/tmp/x.dwg".into()), &Value::Null).is_err(), "DWG can't be written");
+        assert!(export(&mut app, None, Some("/tmp/x.pmd".into()), &Value::Null).is_err(), "PageMaker can't be written");
     }
 
     #[test]
@@ -801,9 +497,9 @@ mod tests {
         let files = r["files"].as_array().unwrap();
         assert_eq!(files.len(), 2);
         assert_eq!(files[0]["name"], "Artboard-2.pdf");
-        assert!(app.ui.dialog.is_none());
+        assert!(open_dialogs(&app).is_empty());
         app.run("file.exportForScreens", Value::Null).unwrap();
-        assert_eq!(app.ui.dialog.as_ref().map(|d| d.kind.as_str()), Some("exportForScreens"));
+        assert!(open_dialogs(&app).iter().any(|d| d.key.as_deref() == Some("exportForScreens")));
     }
 
     #[test]
@@ -811,12 +507,42 @@ mod tests {
         let (mut app, written) = app();
         app.session.execute("file.new", &json!({"width": 60, "height": 40})).unwrap();
         app.session.execute("shape.rectangle", &json!({"x": 5, "y": 5, "width": 20, "height": 10})).unwrap();
-        app.services.pick_save = Some(Box::new(|_: &FilePick| Some("/tmp/sel.svg".into())));
-        assert_eq!(app.run("document.exportSelection", json!({})).unwrap()["path"], "/tmp/sel.svg");
+        let picker = scripted(&mut app);
+        let ctx = app.ui_ctx.clone().expect("a window context");
+        let r = app.run("document.exportSelection", json!({})).unwrap();
+        assert_eq!(r["pending"], "fileDialog", "the format comes from the picked path: the panel asks first");
+        picker.answer_saved("/tmp/sel.svg", None);
+        poll(&mut app, &ctx);
+        let options = open_dialogs(&app).into_iter().rfind(|d| d.key.as_deref() == Some("svgOptions")).expect("the picked format's options follow");
+        crate::tests::picks::answer_dialog(&mut app, options.id, &[], true);
+        assert_eq!(written.borrow()[0].0, "/tmp/sel.svg");
         app.run("document.exportSelection", json!({"path": "/tmp/sel.png"})).unwrap();
         let w = written.borrow();
         assert!(String::from_utf8_lossy(&w[0].1).contains("<svg"), "SVG from the picked name");
         assert_eq!(&w[1].1[1..4], b"PNG", "PNG from the given path");
+    }
+
+    /// An option skips the options dialog, but without `path` the save panel still picks the file.
+    #[test]
+    fn export_selection_with_an_option_and_no_path_asks_for_the_file_only() {
+        let (mut app, written) = app();
+        app.session.execute("file.new", &json!({"width": 60, "height": 40})).unwrap();
+        app.session.execute("shape.rectangle", &json!({"x": 5, "y": 5, "width": 20, "height": 10})).unwrap();
+        let picker = scripted(&mut app);
+        let ctx = app.ui_ctx.clone().expect("a window context");
+        let r = app.run("document.exportSelection", json!({"scale": 2})).unwrap();
+        assert_eq!(r["pending"], "fileDialog");
+        assert_eq!(picker.requests().len(), 1, "the save panel picks the file");
+        picker.answer_saved("/tmp/sel.png", None);
+        poll(&mut app, &ctx);
+        assert!(open_dialogs(&app).is_empty(), "no options dialog follows");
+        assert_eq!(&written.borrow()[0].1[1..4], b"PNG");
+        app.run("document.exportSelection", json!({"path": "/tmp/sel2.png", "scale": 2})).unwrap();
+        assert_eq!(picker.requests().len(), 1, "a path writes without the save panel");
+        let w = written.borrow();
+        assert_eq!(w.len(), 2);
+        assert_eq!(w[0].0, "/tmp/sel.png", "the picked file");
+        assert_eq!(w[1].0, "/tmp/sel2.png", "the given path");
     }
 
     #[test]
@@ -830,11 +556,346 @@ mod tests {
     fn control_export_without_path_returns_bytes() {
         let (mut app, written) = app();
         app.session.execute("file.new", &json!({"width": 30, "height": 20})).unwrap();
-        let (req, _) = crate::control::ControlRequest::new("app.export", json!({"format": "png", "scale": 2}));
-        let crate::control::Outcome::Done(r) = crate::control::handle(&mut app, &egui::Context::default(), &req) else { panic!("not done") };
+        let (req, _) = craft::automation::control::ControlRequest::new("app.export", json!({"format": "png", "scale": 2}));
+        let craft::automation::Reply::Done(r) = crate::control::handle(&mut app, &crate::testing::ui_context(), &req) else { panic!("not done") };
         assert_eq!(r["ok"], true, "{r}");
         let png = vectorcraft_format::base64_decode(r["result"]["dataBase64"].as_str().unwrap()).unwrap();
         assert_eq!(&png[16..20], 60u32.to_be_bytes(), "30 pt at scale 2");
         assert!(written.borrow().is_empty(), "no file and no save dialog");
+    }
+
+    /// A presets file, a Libraries panel file or a graphic style library that is opened or dropped
+    /// goes to its importer as the file's bytes: a byte that is not UTF-8 is refused instead of
+    /// read as a replacement character.
+    #[test]
+    fn opened_preset_and_library_files_keep_their_bytes() {
+        let (mut app, _) = app();
+        app.run("file.new", json!({"width": 60, "height": 40})).unwrap();
+        app.run("document.exportPresets.save", json!({"name": "Pack", "settings": {"formats": [{"format": "svg"}]}})).unwrap();
+        let presets = app.run("document.exportPresets.export", json!({"names": ["Pack"]})).unwrap()["data"].as_str().unwrap().to_string();
+        let lib = app.run("library.create", json!({"name": "Brand"})).unwrap()["id"].as_str().unwrap().to_string();
+        let library = app.run("library.export", json!({ "library": lib })).unwrap()["data"].as_str().unwrap().to_string();
+        let styles = app.run("graphicStyle.saveLibrary", json!({"name": "Kit"})).unwrap()["data"].as_str().unwrap().to_string();
+        for (file, text, name) in [("pack.vcexportpresets", presets, "Pack"), ("brand.vclibrary", library, "Brand"), ("kit.vcstyles", styles, "Kit")]
+        {
+            let mut bytes = text.as_bytes().to_vec();
+            bytes.insert(text.find(name).unwrap() + 2, 0xFF);
+            assert!(open_bytes(&mut app, file, &bytes, None).is_err(), "{file}: {}", app.ui.status);
+            // The file as it was still opens.
+            open_bytes(&mut app, file, text.as_bytes(), None).unwrap();
+        }
+        assert_eq!(app.session.prefs.screen_export_presets.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Pack", "Pack 2"]);
+    }
+
+    /// Open Recent lists a file once when it is opened again by another spelling of its path; other
+    /// files stay listed, what each entry resolved to is kept with the UI state, and a file that no
+    /// longer exists matches only its own spelling.
+    #[test]
+    fn open_recent_lists_one_file_once_under_another_spelling() {
+        let (mut app, _) = app();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::create_dir(dir.path().join("other")).unwrap();
+        let file = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let (a, b) = (file("a.svg"), file("b.svg"));
+        std::fs::write(&a, "<svg/>").unwrap();
+        std::fs::write(&b, "<svg/>").unwrap();
+        app.ui.recent_files = vec![file("c.svg")];
+        note_recent(&mut app, &a);
+        note_recent(&mut app, &b);
+        assert_eq!(app.ui.recent_files, [b.clone(), a.clone(), file("c.svg")]);
+        app.ui.recent_files.pop();
+
+        let dotted = file("./a.svg");
+        note_recent(&mut app, &dotted);
+        assert_eq!(app.ui.recent_files, [dotted.clone(), b.clone()]);
+        let up = file("sub/../a.svg");
+        note_recent(&mut app, &up);
+        assert_eq!(app.ui.recent_files, [up.clone(), b.clone()]);
+        // Neither spelling is the resolved path: the entry matches by what it resolved to when noted.
+        let over = file("other/../a.svg");
+        note_recent(&mut app, &over);
+        assert_eq!(app.ui.recent_files, [over.clone(), b.clone()]);
+        // What the entries resolved to is saved with the UI state, so the next session matches too.
+        app.ui = serde_json::from_value(serde_json::to_value(&app.ui).unwrap()).unwrap();
+        note_recent(&mut app, &up);
+        assert_eq!(app.ui.recent_files, [up.clone(), b.clone()]);
+
+        let gone = file("gone.svg");
+        note_recent(&mut app, &gone);
+        note_recent(&mut app, &file("sub/../gone.svg"));
+        assert_eq!(app.ui.recent_files.len(), 4, "a missing file is not resolved: {:?}", app.ui.recent_files);
+        note_recent(&mut app, &gone);
+        assert_eq!(app.ui.recent_files[1..], [file("sub/../gone.svg"), up, b]);
+        assert_eq!(app.ui.recent_keys.len(), 2, "a missing file has no resolved path: {:?}", app.ui.recent_keys);
+        app.run("file.clearRecent", json!({})).unwrap();
+        assert!(app.ui.recent_keys.is_empty());
+    }
+
+    /// Open Recent entries saved with no resolved paths (preferences from before they were kept) are
+    /// resolved when a file with the same file name is noted: another spelling of the opened file is
+    /// dropped, entries with other file names are not looked up, and a file that no longer exists
+    /// stays listed and is not looked up again in the session.
+    #[test]
+    fn open_recent_resolves_entries_saved_without_resolved_paths() {
+        let (mut app, _) = app();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let file = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let (a, b) = (file("a.svg"), file("b.svg"));
+        std::fs::write(&a, "<svg/>").unwrap();
+        std::fs::write(&b, "<svg/>").unwrap();
+        let up = file("sub/../a.svg");
+        let gone = dir.path().join("gone").join("a.svg").to_string_lossy().into_owned();
+        let real = vectorcraft_engine::cmd::findfiles::real_path(&a).unwrap().to_string_lossy().into_owned();
+        assert!(up != a && up != real);
+        let mut saved = serde_json::to_value(&app.ui).unwrap();
+        saved["recent_files"] = json!([up, gone, b]);
+        saved.as_object_mut().unwrap().remove("recent_keys");
+        app.ui = serde_json::from_value(saved).unwrap();
+        assert!(app.ui.recent_keys.is_empty());
+
+        note_recent(&mut app, &a);
+        background::wait_lookups(&mut app);
+        assert_eq!(app.ui.recent_files, [a.clone(), gone.clone(), b.clone()]);
+        assert_eq!(app.ui.recent_keys.keys().collect::<Vec<_>>(), [&a], "only a.svg entries are looked up");
+        note_recent(&mut app, &real);
+        background::wait_lookups(&mut app);
+        assert_eq!(app.ui.recent_files, [real.clone(), gone.clone(), b.clone()]);
+        std::fs::create_dir(dir.path().join("gone")).unwrap();
+        std::fs::write(&gone, "<svg/>").unwrap();
+        note_recent(&mut app, &real);
+        assert!(!app.background.looking_up(), "a missing entry is looked up once a session");
+        assert_eq!(app.ui.recent_files, [real, gone.clone(), b]);
+        assert!(!app.ui.recent_keys.contains_key(&gone), "{:?}", app.ui.recent_keys);
+    }
+
+    /// A host that keeps each job for the test to run.
+    #[derive(Default)]
+    struct Held(std::sync::Mutex<Vec<Box<dyn FnOnce() + Send>>>);
+
+    impl craft::host::Jobs for Held {
+        fn spawn(&self, _name: &str, job: Box<dyn FnOnce() + Send>) {
+            self.0.lock().unwrap().push(job);
+        }
+    }
+
+    impl Held {
+        /// Runs the jobs held so far → how many there were.
+        fn run_all(&self) -> usize {
+            let jobs = std::mem::take(&mut *self.0.lock().unwrap());
+            let n = jobs.len();
+            jobs.into_iter().for_each(|job| job());
+            n
+        }
+    }
+
+    /// A folder with `a.svg` and `b.svg`, an Open Recent list of `sub/../a.svg` and `b.svg` saved with
+    /// no resolved paths, and an app whose background jobs wait for the test → (app, jobs, folder,
+    /// `a.svg`, `sub/../a.svg`, `b.svg`).
+    fn legacy_recent() -> (VectorcraftApp, std::sync::Arc<Held>, tempfile::TempDir, String, String, String) {
+        let (mut app, _) = app();
+        let held = std::sync::Arc::new(Held::default());
+        crate::tests::background::with_jobs(&mut app, held.clone());
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let file = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let (a, up, b) = (file("a.svg"), file("sub/../a.svg"), file("b.svg"));
+        std::fs::write(&a, "<svg/>").unwrap();
+        std::fs::write(&b, "<svg/>").unwrap();
+        app.ui.recent_files = vec![up.clone(), b.clone()];
+        (app, held, dir, a, up, b)
+    }
+
+    /// Noting an opened file does not look up the Open Recent entries with no resolved path during
+    /// the UI pass: the lookup waits on a background job.
+    #[test]
+    fn open_recent_does_not_look_up_entries_without_resolved_paths_on_the_ui_thread() {
+        let (mut app, held, _dir, a, up, b) = legacy_recent();
+        note_recent(&mut app, &a);
+        assert_eq!(app.ui.recent_files, [a.clone(), up.clone(), b]);
+        assert_eq!(app.ui.recent_keys.keys().collect::<Vec<_>>(), [&a], "{:?}", app.ui.recent_keys);
+        assert!(app.background.looking_up());
+        assert_eq!(held.0.lock().unwrap().len(), 1, "one job looks the entries up");
+    }
+
+    /// Another spelling of the opened file leaves Open Recent once its lookup's result is applied.
+    #[test]
+    fn open_recent_drops_another_spelling_once_its_lookup_is_applied() {
+        let (mut app, held, _dir, a, _up, b) = legacy_recent();
+        note_recent(&mut app, &a);
+        assert_eq!(held.run_all(), 1);
+        background::poll(&mut app);
+        assert!(!app.background.looking_up());
+        assert_eq!(app.ui.recent_files, [a.clone(), b]);
+        assert_eq!(app.ui.recent_keys.keys().collect::<Vec<_>>(), [&a], "{:?}", app.ui.recent_keys);
+    }
+
+    /// A file opened while a lookup runs keeps its place: the result is applied to the list as it is
+    /// then, the looked-up spelling of the first file is dropped, a file of the same name in another
+    /// folder stays, and the entry being looked up is not looked up a second time.
+    #[test]
+    fn open_recent_applies_a_lookup_to_the_list_as_it_is_when_it_ends() {
+        let (mut app, held, dir, a, _up, b) = legacy_recent();
+        std::fs::create_dir(dir.path().join("other")).unwrap();
+        let other = dir.path().join("other").join("a.svg").to_string_lossy().into_owned();
+        std::fs::write(&other, "<svg/>").unwrap();
+        note_recent(&mut app, &a);
+        note_recent(&mut app, &other);
+        assert_eq!(app.ui.recent_files.len(), 4, "{:?}", app.ui.recent_files);
+        assert_eq!(held.run_all(), 1, "the entry already being looked up is not looked up again");
+        background::poll(&mut app);
+        assert!(app.ui.recent_pending.is_empty(), "{:?}", app.ui.recent_pending);
+        assert_eq!(app.ui.recent_files, [other.clone(), a.clone(), b]);
+        let mut keys: Vec<&String> = app.ui.recent_keys.keys().collect();
+        keys.sort();
+        let mut want = vec![&a, &other];
+        want.sort();
+        assert_eq!(keys, want, "{:?}", app.ui.recent_keys);
+    }
+
+    /// With Open Recent full, an entry a lookup still runs for keeps the oldest entry listed: when the
+    /// lookup removes it as another spelling of the opened file, the oldest entry stays. Settings
+    /// saved meanwhile keep the newest entries up to the limit.
+    #[test]
+    fn open_recent_keeps_the_oldest_entry_while_a_lookup_may_remove_another() {
+        let (mut app, held, dir, a, up, _b) = legacy_recent();
+        let fillers: Vec<String> = (0..MAX_RECENT_FILES - 1).map(|i| dir.path().join(format!("{i}.svg")).to_string_lossy().into_owned()).collect();
+        app.ui.recent_files = std::iter::once(up).chain(fillers.iter().cloned()).collect();
+        note_recent(&mut app, &a);
+        assert_eq!(app.ui.recent_files.len(), MAX_RECENT_FILES + 1, "{:?}", app.ui.recent_files);
+        let saved = crate::settings::from_app(&app).ui;
+        assert_eq!(saved.recent_files[..], app.ui.recent_files[..MAX_RECENT_FILES], "settings saved meanwhile");
+        let want: Vec<String> = std::iter::once(a).chain(fillers).collect();
+        assert!(saved.recent_keys.keys().all(|p| saved.recent_files.contains(p)), "{:?}", saved.recent_keys);
+        assert_eq!(held.run_all(), 1);
+        background::poll(&mut app);
+        assert_eq!(app.ui.recent_files, want);
+    }
+
+    /// A lookup does not drop an entry for a file that an entry above it resolved to when noted but no
+    /// longer does (a link that leads elsewhere now).
+    #[cfg(unix)]
+    #[test]
+    fn open_recent_keeps_an_entry_whose_match_above_leads_elsewhere_now() {
+        let (mut app, held, dir, a, up, b) = legacy_recent();
+        let link = dir.path().join("link.svg").to_string_lossy().into_owned();
+        std::os::unix::fs::symlink(&a, &link).unwrap();
+        app.ui.recent_files = vec![b.clone()];
+        note_recent(&mut app, &link);
+        assert!(!app.background.looking_up());
+        app.ui.recent_files.insert(1, up.clone());
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&b, &link).unwrap();
+        std::fs::create_dir(dir.path().join("other")).unwrap();
+        let other = dir.path().join("other").join("a.svg").to_string_lossy().into_owned();
+        std::fs::write(&other, "<svg/>").unwrap();
+        note_recent(&mut app, &other);
+        assert_eq!(held.run_all(), 1, "{:?}", app.ui.recent_files);
+        background::poll(&mut app);
+        assert_eq!(app.ui.recent_files, [other, link, up.clone(), b]);
+        assert!(app.ui.recent_keys.contains_key(&up), "{:?}", app.ui.recent_keys);
+    }
+
+    /// When the only entry above an entry with the same resolved path was resolved after the lookup
+    /// started (a link opened meanwhile), the lookup leaves the entry listed and a new lookup checks
+    /// that link: it drops the entry while the link still leads to the same file, and keeps it once
+    /// the link leads elsewhere.
+    #[cfg(unix)]
+    #[test]
+    fn open_recent_checks_again_an_entry_whose_match_was_resolved_after_the_lookup_started() {
+        for retarget in [false, true] {
+            let (mut app, held, dir, a, up, b) = legacy_recent();
+            std::fs::create_dir(dir.path().join("other")).unwrap();
+            let other = dir.path().join("other").join("a.svg").to_string_lossy().into_owned();
+            std::fs::write(&other, "<svg/>").unwrap();
+            note_recent(&mut app, &other);
+            let link = dir.path().join("link.svg").to_string_lossy().into_owned();
+            std::os::unix::fs::symlink(&a, &link).unwrap();
+            note_recent(&mut app, &link);
+            if retarget {
+                std::fs::remove_file(&link).unwrap();
+                std::os::unix::fs::symlink(&b, &link).unwrap();
+            }
+            assert_eq!(held.run_all(), 1);
+            background::poll(&mut app);
+            assert_eq!(app.ui.recent_files, [link.clone(), other.clone(), up.clone(), b.clone()], "retarget {retarget}");
+            assert!(!app.ui.recent_keys.contains_key(&up), "{:?}", app.ui.recent_keys);
+            assert_eq!(held.run_all(), 1, "a new lookup checks the link");
+            background::poll(&mut app);
+            let want = if retarget { vec![link, other, up.clone(), b] } else { vec![link, other, b] };
+            assert_eq!(app.ui.recent_files, want, "retarget {retarget}");
+            assert!(app.ui.recent_pending.is_empty(), "{:?}", app.ui.recent_pending);
+        }
+    }
+
+    /// A host that drops every job without running it, as one does when a thread can't be started.
+    struct Dropping;
+
+    impl craft::host::Jobs for Dropping {
+        fn spawn(&self, _name: &str, _job: Box<dyn FnOnce() + Send>) {}
+    }
+
+    /// A lookup whose job is dropped ends at the next poll: Open Recent goes back to its limit.
+    #[test]
+    fn open_recent_ends_a_lookup_whose_job_is_dropped() {
+        let (mut app, _held, dir, a, up, _b) = legacy_recent();
+        crate::tests::background::with_jobs(&mut app, std::sync::Arc::new(Dropping));
+        let fillers: Vec<String> = (0..MAX_RECENT_FILES - 1).map(|i| dir.path().join(format!("{i}.svg")).to_string_lossy().into_owned()).collect();
+        app.ui.recent_files = std::iter::once(up.clone()).chain(fillers).collect();
+        note_recent(&mut app, &a);
+        background::poll(&mut app);
+        assert!(!app.background.looking_up());
+        assert!(app.ui.recent_pending.is_empty(), "{:?}", app.ui.recent_pending);
+        assert_eq!(app.ui.recent_files.len(), MAX_RECENT_FILES);
+        assert_eq!(app.ui.recent_files[1], up);
+    }
+
+    /// The entry that falls off the end of Open Recent takes its resolved path with it.
+    #[test]
+    fn open_recent_drops_the_resolved_path_when_an_entry_is_evicted() {
+        let (mut app, _) = app();
+        let dir = tempfile::tempdir().unwrap();
+        let file = |i| {
+            let path = dir.path().join(format!("{i}.svg")).to_string_lossy().into_owned();
+            std::fs::write(&path, "<svg/>").unwrap();
+            path
+        };
+        let oldest = file(0);
+        note_recent(&mut app, &oldest);
+        for i in 1..MAX_RECENT_FILES {
+            note_recent(&mut app, &file(i));
+        }
+        assert!(app.ui.recent_keys.contains_key(&oldest));
+
+        let newest = file(MAX_RECENT_FILES);
+        note_recent(&mut app, &newest);
+        assert_eq!(app.ui.recent_files.len(), MAX_RECENT_FILES);
+        assert!(!app.ui.recent_files.contains(&oldest));
+        assert!(!app.ui.recent_keys.contains_key(&oldest));
+        assert!(app.ui.recent_keys.contains_key(&newest));
+    }
+
+    /// A link in Open Recent that now leads to another file stays listed when the file it led to
+    /// before is opened.
+    #[cfg(unix)]
+    #[test]
+    fn open_recent_keeps_a_link_that_leads_elsewhere_now() {
+        let (mut app, _) = app();
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let (a, b, link) = (file("a.svg"), file("b.svg"), file("link.svg"));
+        std::fs::write(&a, "<svg/>").unwrap();
+        std::fs::write(&b, "<svg/>").unwrap();
+        std::os::unix::fs::symlink(&a, &link).unwrap();
+        note_recent(&mut app, &link);
+        note_recent(&mut app, &a);
+        assert_eq!(app.ui.recent_files, std::slice::from_ref(&a), "the link led to the same file");
+
+        note_recent(&mut app, &link);
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&b, &link).unwrap();
+        note_recent(&mut app, &a);
+        assert_eq!(app.ui.recent_files, [a, link]);
     }
 }

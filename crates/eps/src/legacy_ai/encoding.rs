@@ -1,0 +1,368 @@
+use super::writer::Writer;
+use super::{
+    Affine, Arc, AreaOptions, BezPath, CharAlign, CharPosition, CharStyle, Color, CompositeFont, Document, GlyphForm, Gradient, GradientKind,
+    JAPANESE, LeadingModel, Paint, ParaStyle, PathAlign, PathData, PathEffect, StrokeLayer, TextKind, TextObject, TextRun, Write, japanese_code,
+    latin, ps, stroke, with_selectors,
+};
+use vectorcraft_doc::{LineCap, StrokeAlign};
+
+/// A gradient definition: `%AI5_BeginGradient: (name)`, `(name) type stops Bd`, `[`, the stops
+/// (`colorSpec colorStyle midPoint rampPoint %_Bs`, each with its midpoint to the next stop), `BD`,
+/// `%AI5_EndGradient`. A linear gradient's stops are listed from the last to the first (§1.4.3). A
+/// radial gradient's stops are listed from the first to the last, as in §3.5.2's radial
+/// definition (10, then 100).
+pub(super) fn gradient_def(s: &mut String, w: &Writer, name: &str, g: &Gradient) {
+    let name = latin_string(name);
+    let radial = g.kind == GradientKind::Radial;
+    let kind = if radial { 1 } else { 0 };
+    let _ = writeln!(s, "%AI5_BeginGradient: {name}\n{name} {kind} {} Bd\n[", g.stops.len());
+    let mut stops: Vec<_> = g.stops.iter().collect();
+    if !radial {
+        stops.reverse();
+    }
+    for stop in stops {
+        let paint = Paint::Solid { color: stop.color, swatch: stop.swatch.clone(), tint: stop.tint };
+        match w.ink(&paint) {
+            Ink::Gray(v) => {
+                ps::push_num(s, f64::from(v));
+                s.push_str(" 0 ");
+            }
+            Ink::Cmyk(c) => {
+                ps::push_nums(s, &c.map(f64::from));
+                s.push_str("1 ");
+            }
+            Ink::Rgb(c, rgb) => {
+                ps::push_nums(s, &c.map(f64::from));
+                ps::push_nums(s, &rgb.map(f64::from));
+                s.push_str("2 ");
+            }
+            Ink::Spot { full, name, tint } => {
+                ps::push_nums(s, &full.cmyk.map(f64::from));
+                if let Some(rgb) = full.rgb {
+                    ps::push_nums(s, &rgb.map(f64::from));
+                }
+                let _ = write!(s, "{} ", latin_string(w.spot_name(&name)));
+                ps::push_num(s, f64::from(1.0 - tint));
+                // An RGB custom color (style 4) has its type, 1, after the tint (§3.5.2, Table 8).
+                s.push_str(if full.rgb.is_some() { " 1 4 " } else { " 3 " });
+            }
+        }
+        // The ramp point to five decimals of its percent: a gradient's stops repeated many times
+        // keep their places in each run.
+        ps::push_num(s, f64::from(stop.midpoint) * 100.0);
+        s.push(' ');
+        ps::push_num_places(s, f64::from(stop.offset) * 100.0, 5);
+        s.push_str(" %_Bs\n");
+    }
+    s.push_str("BD\n%AI5_EndGradient\n");
+}
+
+/// A colour as the format writes it.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Ink {
+    /// Lightness (1 is white).
+    Gray(f32),
+    Cmyk([f32; 4]),
+    /// RGB, with its CMYK equivalent.
+    Rgb([f32; 4], [f32; 3]),
+    /// A spot colour's full color, name and tint (1: full).
+    Spot {
+        full: SpotColor,
+        name: String,
+        tint: f32,
+    },
+}
+
+/// The full color of a spot color, as the format writes it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct SpotColor {
+    /// Its CMYK equivalent.
+    pub cmyk: [f32; 4],
+    /// Its RGB values when it is written as an RGB custom color, else `None` (a CMYK one).
+    pub rgb: Option<[f32; 3]>,
+}
+
+pub(super) use crate::ai_ops::{average, unit};
+
+/// Can `a` be drawn through (a finite, non-flat map)?
+pub(super) fn invertible(a: Affine) -> bool {
+    let det = a.determinant();
+    det.is_finite() && det.abs() > 1e-12
+}
+
+/// Name `name` as a PostScript string of its characters' Windows-1252 codes (a character outside
+/// Windows-1252 is left out: [`Writer::latin_name`] replaces them first).
+pub(super) fn latin_string(name: &str) -> String {
+    let bytes: Vec<u8> = name.chars().filter_map(latin::encode).collect();
+    ps::bytes(&bytes)
+}
+
+/// Can type `t` of document `doc` be written as text: text strings can hold it ([`holds_as_text`]),
+/// no character is rotated ([`rotated`]) and no run is set in one of the document's composite
+/// fonts, which a reader can't find by its name?
+pub(super) fn writable(doc: &Document, t: &TextObject) -> bool {
+    holds_as_text(t) && !rotated(t) && !t.runs.iter().any(|r| CompositeFont::named(&doc.composite_fonts, &r.style.font_family).is_some())
+}
+
+/// Has type `t` visible characters with Character Rotation? A legacy `.ai` text object's character
+/// attributes have none that turns a character (§15), so such type is written as its outlines.
+pub(super) fn rotated(t: &TextObject) -> bool {
+    t.runs.iter().any(|r| {
+        let turn = r.style.rotation;
+        turn.is_finite() && turn.rem_euclid(360.0) != 0.0 && r.text.chars().any(|c| !c.is_whitespace())
+    })
+}
+
+/// Run `r`'s characters as they are drawn and written: uppercase with All Caps.
+pub(super) fn shown_text(r: &TextRun) -> String {
+    if r.style.all_caps { r.text.to_uppercase() } else { r.text.clone() }
+}
+
+/// Is run text `text` ([`shown_text`]) set in its font's Japanese form ([`japanese_code`]), as any
+/// character outside Windows-1252 makes it?
+pub(super) fn in_japanese(text: &str) -> bool {
+    text.chars().any(|c| latin::encode(c).is_none())
+}
+
+/// Can the strings of a run in style `st` hold its characters `text`? Each is in Windows-1252, or
+/// each of the others is in the Japanese encoding and the run's font is a Japanese one. An installed
+/// font is Japanese when it has あ or ア, and it must have a glyph for each of the others too: the file
+/// names one font for the run, not the one the canvas draws a missing glyph in. A font that isn't
+/// installed is taken as Japanese when any run in the same family has kana, ideographs or full-width
+/// characters. Windows-1252 characters stay text even when the font lacks their glyphs.
+fn encodable(text: &str, st: &CharStyle, japanese_family: bool) -> bool {
+    if !in_japanese(text) {
+        return true;
+    }
+    if !with_selectors(text).all(|(c, selector)| (selector.is_none() && latin::encode(c).is_some()) || japanese_code(c, selector).is_some()) {
+        return false;
+    }
+    let mut others = with_selectors(text).map(|(c, _)| c).filter(|&c| latin::encode(c).is_none());
+    match named_face(st) {
+        Some(face) => (face.covers('あ') || face.covers('ア')) && others.all(|c| c.is_whitespace() || face.covers(c)),
+        None => japanese_family,
+    }
+}
+
+/// Can text strings hold type `t`: horizontal, without ruby or warichu (which a text object can't
+/// hold), its runs plain characters (no inline graphics) that the strings can hold
+/// ([`encodable`]), filled and stroked with colours?
+pub(super) fn holds_as_text(t: &TextObject) -> bool {
+    let solid = |p: &Paint| matches!(p, Paint::Solid { .. } | Paint::None);
+    let japanese_families: std::collections::HashSet<_> = t
+        .runs
+        .iter()
+        .filter(|r| r.text.chars().any(|c| matches!(c, '\u{3000}'..='\u{30ff}' | '\u{4e00}'..='\u{9fff}' | '\u{ff00}'..='\u{ffef}')))
+        .map(|r| r.style.font_family.as_str())
+        .collect();
+    !t.vertical
+        && t.ruby.is_empty()
+        && !t.stacks_warichu()
+        && t.runs.iter().any(|r| !r.text.is_empty())
+        && t.runs.iter().all(|r| {
+            r.inline.is_none()
+                && solid(&r.style.fill)
+                && solid(&r.style.stroke)
+                // Long dash lists can reject the entire AI file. Keep their glyph paint by
+                // taking the existing type-outline path instead of writing a solid stroke.
+                && (!r.style.has_stroke() || crate::ai_ops::dash_fits(&r.style.stroke_layer()))
+                && encodable(&shown_text(r), &r.style, japanese_families.contains(r.style.font_family.as_str()))
+        })
+}
+
+/// Has type `t` attributes a legacy `.ai` text object can't hold (lost when it's written as text)?
+pub(super) fn lost_attributes(t: &TextObject) -> bool {
+    let run_lost = |s: &CharStyle| {
+        s.underline
+            || s.strikethrough
+            || s.optical_kerning
+            || s.small_caps.is_some()
+            || s.position != CharPosition::Normal
+            // Its text operators (§15.4) have no Insert Aki.
+            || s.aki_left != 0.0
+            || s.aki_right != 0.0
+            || s.tsume != 0.0
+            || s.char_align != CharAlign::default()
+            || !s.features.is_empty()
+            || s.glyph_form != GlyphForm::default()
+            || s.glyph_alternate.is_some()
+            || !s.font_axes.is_empty()
+    };
+    let para_lost = |p: &ParaStyle| p.space_after != 0.0 || !p.tabs.is_empty() || p.list.is_some() || p.leading_model != LeadingModel::default();
+    t.runs.iter().any(|r| run_lost(&r.style))
+        || t.paragraph_styles().iter().any(para_lost)
+        || (t.runs.iter().any(|r| in_japanese(&shown_text(r))) && lost_japanese_attributes(t))
+        || t.optical_margin
+        || t.system_layout
+        || !t.fractional_widths
+        || (matches!(t.kind, TextKind::Area { .. }) && t.area != AreaOptions::default())
+        || (matches!(t.kind, TextKind::OnPath { .. })
+            && (t.path_effect != PathEffect::default()
+                || t.path_align != PathAlign::default()
+                || t.path_spacing != 0.0
+                || end_bracket(t)
+                || t.kind.starts_before_path()))
+        || several_paths(&t.kind)
+}
+
+/// Has type `t` settings that change only Japanese type and that the file is written without:
+/// Proportional Metrics, and a paragraph's mojikumi, kinsoku, burasagari and repeated-character
+/// processing?
+fn lost_japanese_attributes(t: &TextObject) -> bool {
+    let default = ParaStyle::default();
+    let settings = |p: &ParaStyle| {
+        (
+            (p.mojikumi, p.mojikumi_before_roman, p.mojikumi_after_roman, p.burasagari),
+            (p.kinsoku, p.kinsoku_set.clone(), p.kinsoku_type, p.bunri_kinshi, p.kurikaeshi_moji_shori),
+        )
+    };
+    t.runs.iter().any(|r| r.style.proportional_metrics) || t.paragraph_styles().iter().any(|p| settings(p) != settings(&default))
+}
+
+/// Does type on a path `t` end before its path does (an open path's end, or once around a
+/// closed path)? A legacy `.ai` text path holds where the type starts and no end (§15).
+fn end_bracket(t: &TextObject) -> bool {
+    let (TextKind::OnPath { path, .. }, Some((start, end))) = (&t.kind, t.kind.path_span()) else { return false };
+    let reach = if path.is_closed() { end - start } else { end };
+    reach < 1.0 - 1e-9
+}
+
+/// Has the frame of area type, or the path of type on a path, `kind` more than one subpath with
+/// anchors? A legacy `.ai` text object is written with the first one only.
+fn several_paths(kind: &TextKind) -> bool {
+    let (TextKind::Area { frame: path } | TextKind::OnPath { path, .. }) = kind else { return false };
+    path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count() > 1
+}
+
+/// The PostScript name that style `st` keeps from the file it was opened from
+/// ([`CharStyle::font_postscript`]), when this file can name the font by it: it is a PostScript name,
+/// without a predefined CMap's name after it, which would set how the strings are read, it stays one
+/// in its Japanese form (`_name-83pv-RKSJ-H`), and the style has no Variable Font settings (type with
+/// them is written in the face it is drawn in).
+fn kept_name(st: &CharStyle) -> Option<&str> {
+    let name = st.font_postscript.as_deref().filter(|_| st.font_axes.is_empty())?;
+    let written = crate::import::postscript_word(&format!("_{name}-{JAPANESE}"));
+    (written && !name.is_empty() && crate::import::composite_font(name).is_none()).then_some(name)
+}
+
+/// The document or installed face that type in style `st` is written in; `None` for a font that
+/// isn't installed, which the file names itself: one whose PostScript name the style keeps
+/// ([`kept_name`]), also when another font of its family and style is installed, or a family that
+/// is missing. A family name that no PostScript name can be made from
+/// (other than ASCII) gives the face the canvas draws the type in instead.
+fn named_face(st: &CharStyle) -> Option<Arc<vectorcraft_text::FontFace>> {
+    let db = vectorcraft_text::FontDb::global();
+    let family = &st.font_family;
+    if st.file_font_id.is_some_and(|id| db.is_file_font(id)) {
+        return db.style_face(st);
+    }
+    if let Some(name) = kept_name(st) {
+        return crate::import::postscript_face(name, None, None);
+    }
+    if family.is_ascii() && family.contains(|c: char| c.is_ascii_alphanumeric()) && !db.has_family(family) {
+        return None;
+    }
+    db.face_version(family, &st.font_style, st.font_version.as_deref())
+}
+
+/// The font type in style `st` is written in: its PostScript name, whether it's TrueType, and its
+/// ascent and descent (ems). A font that isn't installed has the name its style keeps
+/// ([`kept_name`]), else one made of its family and style, or the name of the face it is drawn in
+/// if its family name is non-ASCII.
+pub(super) fn font_of(st: &CharStyle) -> (String, bool, f64, f64) {
+    match named_face(st) {
+        Some(face) => {
+            let (ascent, descent) = face.vertical_metrics();
+            let em = face.units_per_em().max(1.0);
+            let name = face.postscript_name();
+            (name, face.is_truetype(), ascent / em, descent / em)
+        }
+        None => {
+            let name = kept_name(st).map_or_else(|| crate::import::postscript_form(&st.font_family, &st.font_style), str::to_string);
+            (if name.is_empty() { "Helvetica".into() } else { name }, false, 0.75, 0.25)
+        }
+    }
+}
+
+/// `v`, or `default` when it isn't finite.
+pub(super) fn finite(v: f64, default: f64) -> f64 {
+    if v.is_finite() { v } else { default }
+}
+
+/// Where a fraction of `path`'s length is, as the start of type on a path gives it (§15.5.2): the
+/// index of the segment it's on, plus how far along that segment (its curve parameter).
+pub(super) fn segment_point(path: &BezPath, fraction: f64) -> f64 {
+    use kurbo::ParamCurveArclen;
+    const ACCURACY: f64 = 1e-3;
+    let segments: Vec<kurbo::PathSeg> = path.segments().collect();
+    let lengths: Vec<f64> = segments.iter().map(|s| s.arclen(ACCURACY)).collect();
+    let total: f64 = lengths.iter().sum();
+    if !(total.is_finite() && total > 0.0) {
+        return 0.0;
+    }
+    let mut left = fraction.clamp(0.0, 1.0) * total;
+    for (i, (seg, len)) in segments.iter().zip(&lengths).enumerate() {
+        if left <= *len || i + 1 == segments.len() {
+            let t = if *len > 0.0 { seg.inv_arclen(left.min(*len), ACCURACY) } else { 0.0 };
+            return i as f64 + t.clamp(0.0, 0.9999);
+        }
+        left -= len;
+    }
+    0.0
+}
+
+/// Can `p` paint a path object's fill directly (a colour or a linear or radial gradient)?
+pub(super) fn direct_fill(p: &Paint) -> bool {
+    match p {
+        Paint::Solid { .. } => true,
+        Paint::Gradient(g) => {
+            !matches!(g.gradient.kind, GradientKind::Freeform | GradientKind::Conic | GradientKind::Diamond | GradientKind::Contour)
+                && !g.gradient.stops.is_empty()
+        }
+        _ => false,
+    }
+}
+
+/// Can stroke `s` be written as the stroke of a path object (a plain line of a colour)?
+pub(super) fn direct_stroke(s: &StrokeLayer) -> bool {
+    matches!(s.paint, Paint::Solid { .. }) && crate::ai_ops::plain_stroke(s)
+}
+
+/// The color a paint that isn't solid is written as where only a color can be: a gradient with
+/// stops as their average color, any other paint as a middle gray.
+pub(super) fn near_color(p: &Paint) -> Color {
+    match p {
+        Paint::Gradient(g) if !g.gradient.stops.is_empty() => average(&g.gradient),
+        _ => Color::gray(0.5),
+    }
+}
+
+/// Character stroke `s` as a plain line ([`direct_stroke`]): centered on the path, in a solid
+/// color, with its dashes as they are measured along the path. A dash pattern the format can't
+/// hold is left out, and the dots of a cap that paints them are dashes as long as the outline
+/// tolerance.
+pub(super) fn plain_line(s: &StrokeLayer) -> StrokeLayer {
+    let mut s = s.clone();
+    s.align = StrokeAlign::Center;
+    if !matches!(s.paint, Paint::Solid { .. }) {
+        s.paint = Paint::solid(near_color(&s.paint));
+    }
+    if let Some(d) = s.dash.as_mut().filter(|d| d.is_dashed()) {
+        d.align_corners = false;
+        if s.cap != LineCap::Butt {
+            d.pattern.iter_mut().filter(|v| **v == 0.0).for_each(|v| *v = stroke::OUTLINE_TOL);
+        }
+    }
+    if !crate::ai_ops::dash_fits(&s) {
+        s.dash = None;
+    }
+    s
+}
+
+/// Do the dashes of stroke `s` all miss `path`, so that it draws nothing there? A line too thin to
+/// keep an outline is drawn.
+pub(super) fn draws_nothing(path: &PathData, s: &StrokeLayer) -> bool {
+    let line = path.to_bezpath();
+    let width = stroke::aligned_width(s, stroke::is_closed(&line));
+    stroke::line_outline(&line, s, width, stroke::OUTLINE_TOL).elements().is_empty()
+}

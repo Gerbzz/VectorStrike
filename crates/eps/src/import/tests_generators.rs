@@ -4,9 +4,9 @@
 //! fallback to the preview. No generator's files or prologs are copied: these reproduce the
 //! PostScript constructs only.
 
-use vectorcraft_color::{Color, Paint};
+use craft_geom::{FillRule, Point, Rect};
+use vectorcraft_color::{Color, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{ColorMode, Document, Node, NodeKind};
-use vectorcraft_geom::{FillRule, Point, Rect};
 
 use super::tests::{all, bounds, fill, near, objects, read, stroke};
 use crate::import::{Imported, import};
@@ -50,7 +50,24 @@ pub(super) fn pixel(d: &Document, x: u32, y: u32) -> [u8; 4] {
             _ => None,
         })
         .unwrap();
-    let img = image::load_from_memory(&d.images[&im].bytes).unwrap().to_rgba8();
+    let img = craft_image_codecs::decode(&d.images[&im].bytes)
+        .map(|__cimg| {
+            let (__w, __h) = __cimg.dimensions();
+            match (__cimg.layout(), __cimg.sample_type()) {
+                (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                _ => image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(__w, __h, __cimg.to_rgba8()).unwrap()),
+            }
+        })
+        .unwrap()
+        .to_rgba8();
     img.get_pixel(x, y).0
 }
 
@@ -197,7 +214,24 @@ end"##,
     assert_eq!(of_kind(d, "Image").len(), 2);
     let im = all(d).into_iter().find(|n| matches!(&n.kind, NodeKind::Image(im) if im.width == 2)).unwrap();
     let NodeKind::Image(im) = &im.kind else { panic!() };
-    let img = image::load_from_memory(&d.images[&im.key].bytes).unwrap().to_rgba8();
+    let img = craft_image_codecs::decode(&d.images[&im.key].bytes)
+        .map(|__cimg| {
+            let (__w, __h) = __cimg.dimensions();
+            match (__cimg.layout(), __cimg.sample_type()) {
+                (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                _ => image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(__w, __h, __cimg.to_rgba8()).unwrap()),
+            }
+        })
+        .unwrap()
+        .to_rgba8();
     // Painted where the mask is 1, transparent where it is 0.
     assert_eq!([img.get_pixel(0, 0).0, img.get_pixel(1, 0).0], [[255, 0, 0, 255], [0, 255, 0, 0]]);
     assert_eq!([img.get_pixel(0, 1).0, img.get_pixel(1, 1).0], [[0, 0, 255, 0], [255, 255, 255, 255]]);
@@ -592,6 +626,62 @@ showpage"##;
     assert!(near(bounds(&meshes[1]), Rect::new(150.0, 90.0, 190.0, 140.0)), "{:?}", bounds(&meshes[1]));
 }
 
+/// Ghostscript 9's `eps2write` copies the initial graphics state (`currenthalftone`,
+/// `currentcolortransfer`) into global VM before it draws, with a copier for each composite type.
+/// It copies only what `gcheck` says is in local VM: `gcheck` is true for every simple object
+/// (PLRM 3rd ed., `gcheck`), so the halftone's numbers stay as they are. Written from the PLRM.
+#[test]
+fn gcheck_is_true_for_simple_objects() {
+    super::tests::check("1 gcheck 2.5 gcheck and /n gcheck and true gcheck and null gcheck and /add load gcheck and mark gcheck and");
+    super::tests::check("(s) gcheck not 1 dict gcheck not and {} gcheck not and 1 scheck and (s) scheck not and");
+    super::tests::check(
+        "/copiers << /dicttype { << exch { cp2g } forall >> } /arraytype { [ exch { cp2g } forall ] } >> def \
+         /cp2g { dup gcheck not { copiers 1 index type get exec } if } bind def \
+         currenthalftone cp2g /Frequency get 60 eq [ currentcolortransfer ] cp2g length 4 eq and",
+    );
+}
+
+/// A header that works around a fault of one printer asks statusdict for the product's name and
+/// compares its start, whatever `version` answers. It also keeps the packing mode, tries the transfer
+/// function, looks for a page device setting and a font, and counts the process colors where there
+/// are any. The file opens as its art, with a TIFF preview or without one.
+#[test]
+fn a_header_asking_for_the_product_name_reads_as_vectors() {
+    let program = r##"%%BeginProlog
+/ExampleHeader 40 dict def ExampleHeader begin
+/has { where { pop true } { false } ifelse } bind def
+/unless { 1 index where { pop pop pop } { def } ifelse } bind def
+/oldpacking currentpacking def true setpacking
+/inks 1 statusdict begin /processcolors has { pop processcolors } if end def
+/negative 0 currenttransfer exec 0.5 ge def
+/enhanced currentpagedevice /PreRenderingEnhance known def
+/hasfont { /Font resourcestatus { pop pop true } { false } ifelse } bind def
+/listed /ExampleMissingFont hasfont def
+/tint { 0 0 0 4 -1 roll setcmykcolor }
+version cvr 47.1 le
+statusdict /product get (Example) anchorsearch { pop pop true } { pop false } ifelse
+and { userdict begin def end } { unless } ifelse
+oldpacking setpacking
+end
+%%EndProlog
+ExampleHeader begin
+negative enhanced or listed or { 0.5 } { 1 } ifelse tint
+20 30 moveto 120 30 lineto 120 110 lineto 20 110 lineto closepath fill
+end
+showpage"##;
+    let ps = file("a drawing program", program);
+    let preview = crate::Raster { width: 4, height: 3, rgba: [0, 128, 0, 255].repeat(12) };
+    let tiff = crate::tiff::encode(&preview, false, false).unwrap();
+    for bytes in [ps.clone(), crate::dos_eps(&ps, &tiff).unwrap()] {
+        let r = import(&bytes).unwrap();
+        assert!(!r.preview && r.warnings.is_empty(), "{:?}", r.warnings);
+        let art = objects(&r.document);
+        assert_eq!(art.len(), 1);
+        assert_eq!(fill(&art[0]).and_then(Paint::color), Some(Color::cmyk(0.0, 0.0, 0.0, 1.0)));
+        assert!(near(bounds(&art[0]), Rect::new(20.0, 40.0, 120.0, 120.0)), "{:?}", bounds(&art[0]));
+    }
+}
+
 /// A procset written as the PostScript Language Reference (3rd ed.) describes the Level 2 and 3
 /// facilities programs probe before drawing: a resource category made from `Generic` and
 /// resources defined and found in it (§3.9), local and global VM (`currentglobal`, `setglobal`,
@@ -662,6 +752,10 @@ fn mesh_and_function_shadings_become_gradient_meshes() {
     let NodeKind::Mesh(g) = &m.kind else { panic!() };
     // Its first corner (the domain's origin) is the first sample.
     assert_eq!(g.points[0].color, Color::rgb(1.0, 0.0, 0.0));
+    // Between the samples it is interpolated (PLRM 3rd ed. §3.10.1, type 0 functions), not the
+    // nearest sample: the middle of the 17 × 17 grid is the average of red, green, blue and black.
+    let mid = g.points[8 * 17 + 8].color.to_rgb_uncalibrated();
+    assert!(mid.iter().all(|c| (c - 0.25).abs() < 1e-3), "{mid:?}");
 
     // Type 4 packed: 8-bit flags, coordinates and components; a triangle and one on its edge.
     let tri = [[0u8, 0, 0, 255, 0, 0], [0, 255, 0, 0, 255, 0], [0, 0, 255, 0, 0, 255], [1, 255, 255, 255, 255, 0]].concat();
@@ -733,11 +827,67 @@ fn masked_images_in_every_interleaving() {
 #[test]
 fn errors_name_the_operator_and_the_procedures() {
     let r = read("{ 1 (a) add } stopped pop 0 0 10 10 rectfill /inner { 1 (a) add } def /outer { inner } def outer");
-    assert!(r.warnings[0].contains("(typecheck in `add`), in `inner` in `outer`"), "{:?}", r.warnings);
+    assert!(r.warnings[0].contains("(typecheck in `add`; a value has the wrong type for the operator), in `inner` in `outer`"), "{:?}", r.warnings);
     let r = read("0 0 10 10 rectfill /p { frobnicate } def p");
     assert!(r.warnings[0].contains("it uses `frobnicate`, which VectorCraft's PostScript reader doesn't know, in `p`"), "{:?}", r.warnings);
     let r = read("0 0 10 10 rectfill 0 0 moveto (x) cvn moveto");
     assert!(r.warnings[0].contains("typecheck in `moveto`: a number"), "{:?}", r.warnings);
+}
+
+/// The warning for a file read only up to an error says what the error's name means in the
+/// reader, after the name, which stays as PostScript spells it.
+#[test]
+fn errors_say_what_the_postscript_error_means() {
+    for (program, want) in [
+        ("1 (a) add", "(typecheck in `add`; a value has the wrong type for the operator)"),
+        ("[1 2] 5 get", "(rangecheck in `get`; a value is outside the range the operator takes)"),
+        ("add", "(stackunderflow in `add`; the operator needs more values than the stack holds)"),
+        ("1 0 div", "(undefinedresult in `div`; a calculation has no result, as in a division by zero)"),
+        ("newpath 10 10 lineto", "(nocurrentpoint in `lineto`; the path has no point to continue from)"),
+        ("cleartomark", "(unmatchedmark in `cleartomark`; the operator looks for a mark on the stack and finds none)"),
+        ("save dup restore restore", "(invalidrestore in `restore`; the program restores a saved state that was already restored)"),
+        ("(x) (r) file", "(invalidfileaccess in `file`; the program opens a file, which the reader can't do)"),
+        ("(x) run", "(undefinedfilename in `run`; the program runs, deletes or renames a file, which the reader can't do)"),
+        ("/Nope /ProcSet findresource", "(undefinedresource in `findresource`: Nope; the program asks for a resource that isn't defined)"),
+        ("<12", "(syntaxerror in `<`; part of the program isn't valid PostScript text)"),
+    ] {
+        let r = read(&format!("0 0 10 10 rectfill {program}"));
+        assert!(r.warnings[0].contains(want), "{program}: {:?}", r.warnings);
+    }
+}
+
+/// Every PostScript error the reader raises has a meaning in [`crate::POSTSCRIPT_ERRORS`] but
+/// `undefined`, which the warning words on its own.
+#[test]
+fn every_postscript_error_the_reader_raises_has_a_meaning() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("import");
+    let mut raised = std::collections::BTreeSet::new();
+    let mut stack = vec![dir];
+    while let Some(d) = stack.pop() {
+        for entry in std::fs::read_dir(&d).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if !name.ends_with(".rs") || name.starts_with("tests") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            for marker in ["Ps(\"", "ps_err(\""] {
+                for (at, _) in text.match_indices(marker) {
+                    let rest = &text[at + marker.len()..];
+                    raised.insert(rest[..rest.find('"').unwrap()].to_string());
+                }
+            }
+        }
+    }
+    assert!(raised.len() >= 15 && raised.contains("typecheck"), "{raised:?}");
+    let missing: Vec<_> = raised.iter().filter(|n| *n != "undefined" && !crate::POSTSCRIPT_ERRORS.iter().any(|(e, _)| e == n)).collect();
+    assert!(missing.is_empty(), "no meaning for {missing:?}");
+    let unused: Vec<_> = crate::POSTSCRIPT_ERRORS.iter().filter(|(e, _)| !raised.contains(*e)).collect();
+    assert!(unused.is_empty(), "never raised: {unused:?}");
 }
 
 /// Operators programs use to probe the interpreter or measure things: file `status`, `token`,
@@ -752,6 +902,11 @@ fn probing_operators_answer() {
         "/n 0 def 0 0 moveto 10 0 lineto { pop pop /n n 1 add def } { pop pop /n n 2 add def } { 6 { pop } repeat } {} pathforall n 3 eq",
     );
     super::tests::check("1 0 0 setrgbcolor currenthsbcolor 1 eq exch 1 eq and exch 0 eq and");
+    // Green largest: hue (2 + (b - r) / d) / 6 = 5/12; blue largest: (4 + (r - g) / d) / 6 = 9/12;
+    // each with saturation 0.8 and brightness 1. Gray has no hue and no saturation.
+    super::tests::check("0.2 1 0.6 setrgbcolor currenthsbcolor 1 eq exch 0.8 sub abs 1e-6 lt and exch 12 mul 5 sub abs 1e-5 lt and");
+    super::tests::check("0.6 0.2 1 setrgbcolor currenthsbcolor 1 eq exch 0.8 sub abs 1e-6 lt and exch 12 mul 9 sub abs 1e-5 lt and");
+    super::tests::check("0.5 setgray currenthsbcolor 0.5 sub abs 1e-6 lt exch 0 eq and exch 0 eq and");
     super::tests::check("currentcacheparams counttomark 2 eq exch pop exch pop exch pop");
     super::tests::check("cachestatus 7 { pop } repeat true");
     super::tests::check("currentcolorrendering /ColorRenderingType known");
@@ -768,19 +923,10 @@ fn probing_operators_answer() {
 /// binary header has one, else its EPSI bitmap preview.
 #[test]
 fn metafile_and_epsi_previews_stand_in() {
-    let ps = super::tests::eps("0 0 10 10 rectfill frobnicate");
     // A placeable metafile of one red rectangle over its 1000-unit frame.
-    let wmf = wmf_rectangle();
-    let mut bytes = vec![0xC5, 0xD0, 0xD3, 0xC6];
-    let words = [30u32, ps.len() as u32, 30 + ps.len() as u32, wmf.len() as u32, 0, 0];
-    for w in words {
-        bytes.extend(w.to_le_bytes());
-    }
-    bytes.extend(0xFFFFu16.to_le_bytes());
-    bytes.extend(&ps);
-    bytes.extend(&wmf);
-    let r = import(&bytes).unwrap();
+    let r = import(&with_wmf(&wmf_rectangle(None))).unwrap();
     assert!(r.preview);
+    assert_eq!(r.document.layers[0].extras().auto_layer_name, Some(1));
     assert!(r.warnings[0].contains("frobnicate") && r.warnings[0].contains("metafile"), "{:?}", r.warnings);
     let paths: Vec<_> = all(&r.document).into_iter().filter(|n| n.kind_label() == "Path").collect();
     assert!(!paths.is_empty());
@@ -790,37 +936,82 @@ fn metafile_and_epsi_previews_stand_in() {
     let epsi = "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n%%EndComments\n%%BeginPreview: 4 2 1 2\n% C0\n% C0\n%%EndPreview\nfrobnicate\n";
     let r = import(epsi.as_bytes()).unwrap();
     assert!(r.preview, "{:?}", r.warnings);
+    assert_eq!(r.document.layers[0].extras().auto_layer_name, Some(1));
     assert_eq!([pixel(&r.document, 0, 0), pixel(&r.document, 3, 1)], [[0, 0, 0, 255], [255, 255, 255, 255]]);
 }
 
-/// A placeable Windows metafile (1000 units an inch) of a red rectangle from (100, 100) to
-/// (900, 900) on a frame of 1000 × 1000 units.
-fn wmf_rectangle() -> Vec<u8> {
+/// A hatch in a metafile preview is stretched over the bounding box with the shape it fills.
+#[test]
+fn a_hatched_metafile_preview_keeps_its_hatch_on_the_art() {
+    let r = import(&with_wmf(&wmf_rectangle(Some(4)))).unwrap();
+    assert!(r.preview);
+    let tiles: Vec<_> = all(&r.document)
+        .into_iter()
+        .filter_map(|n| match n.appearance.fill_paint() {
+            Paint::Pattern { xf, .. } => Some((bounds(&n), xf.as_coeffs())),
+            _ => None,
+        })
+        .collect();
+    let [(shape, tile)] = &tiles[..] else { panic!("one hatched shape: {tiles:?}") };
+    assert!(near(*shape, Rect::new(10.0, 10.0, 90.0, 90.0)), "{shape:?}");
+    // The picture's inch, 72 points, goes to the 100 points of the box.
+    let k = 100.0 / 72.0;
+    for (a, b) in tile.iter().zip([k, 0.0, 0.0, k, 0.0, 0.0]) {
+        assert!((a - b).abs() < 1e-3, "{tile:?}");
+    }
+}
+
+/// An EPS file whose PostScript can't be read, over a box of 100 × 100 points, with `wmf` as its
+/// preview.
+fn with_wmf(wmf: &[u8]) -> Vec<u8> {
+    let ps = super::tests::eps("0 0 10 10 rectfill frobnicate");
+    let mut bytes = vec![0xC5, 0xD0, 0xD3, 0xC6];
+    let words = [30u32, ps.len() as u32, 30 + ps.len() as u32, wmf.len() as u32, 0, 0];
+    for w in words {
+        bytes.extend(w.to_le_bytes());
+    }
+    bytes.extend(0xFFFFu16.to_le_bytes());
+    bytes.extend(&ps);
+    bytes.extend(wmf);
+    bytes
+}
+
+/// A placeable Windows metafile (1000 units an inch) of a rectangle from (100, 100) to (900, 900)
+/// on a frame of 1000 × 1000 units, solid red or with a red hatch.
+fn wmf_rectangle(hatch: Option<u16>) -> Vec<u8> {
+    // CreateBrushIndirect: style, color and hatch.
+    wmf_rectangle_with(1000, vec![0x02FC, if hatch.is_some() { 2 } else { 0 }, 0x00FF, 0, hatch.unwrap_or(0)])
+}
+
+/// The metafile of [`wmf_rectangle`] at `inch` units an inch, its rectangle drawn with the brush or
+/// pen that the record `object` makes.
+pub(super) fn wmf_rectangle_with(inch: u16, object: Vec<u16>) -> Vec<u8> {
     let mut v = vec![];
     let w16 = |v: &mut Vec<u8>, x: u16| v.extend(x.to_le_bytes());
     let w32 = |v: &mut Vec<u8>, x: u32| v.extend(x.to_le_bytes());
     w32(&mut v, 0x9AC6_CDD7);
-    for x in [0u16, 0, 0, 1000, 1000, 1000] {
+    for x in [0u16, 0, 0, 1000, 1000, inch] {
         w16(&mut v, x);
     }
     w32(&mut v, 0);
     let sum = v.chunks(2).fold(0u16, |a, c| a ^ u16::from_le_bytes([c[0], c[1]]));
     w16(&mut v, sum);
     let records: Vec<Vec<u16>> = vec![
-        vec![0x020B, 0, 0],               // SetWindowOrg
-        vec![0x020C, 1000, 1000],         // SetWindowExt
-        vec![0x02FC, 0, 0x00FF, 0, 0],    // CreateBrushIndirect: solid red
+        vec![0x020B, 0, 0],       // SetWindowOrg
+        vec![0x020C, 1000, 1000], // SetWindowExt
+        object,
         vec![0x012D, 0],                  // SelectObject
         vec![0x041B, 900, 900, 100, 100], // Rectangle (bottom, right, top, left)
         vec![0x0000],                     // EOF
     ];
+    let longest = records.iter().map(|r| r.len() + 2).max().unwrap_or(0);
     let size: usize = 9 + records.iter().map(|r| r.len() + 2).sum::<usize>();
     for x in [1u16, 9, 0x0300] {
         w16(&mut v, x);
     }
     w32(&mut v, size as u32);
     w16(&mut v, 1);
-    w32(&mut v, 7);
+    w32(&mut v, longest as u32);
     w16(&mut v, 0);
     for r in records {
         w32(&mut v, r.len() as u32 + 2);
@@ -888,6 +1079,17 @@ fn hostile_patterns_glyphs_and_shadings_end() {
          /Function << /FunctionType 0 /Domain [0 1] /Range [0 1] /Size [99999999] /BitsPerSample 8 /DataSource () >> >> shfill",
     );
     assert!(r.warnings[0].contains("rangecheck in `shfill`: a sampled function"), "{:?}", r.warnings);
+    // A sampled function of two inputs may hold 2^24 samples (4096 × 4096), and no more.
+    let sized = |size: &str| {
+        read(&format!(
+            "0 0 1 1 rectfill << /ShadingType 1 /ColorSpace /DeviceGray \
+             /Function << /FunctionType 0 /Domain [0 1 0 1] /Range [0 1] /Size [{size}] /BitsPerSample 8 /DataSource () >> >> shfill"
+        ))
+    };
+    let r = sized("4096 4096");
+    assert!(!r.warnings.iter().any(|w| w.contains("error")), "{:?}", r.warnings);
+    let r = sized("4096 4097");
+    assert!(r.warnings[0].contains("limitcheck in `shfill`: Size"), "{:?}", r.warnings);
     // Procedures nesting through operators that run them end at the nesting limit.
     for body in ["/f { { f } exec } def f", "/f { true { f } if } def f", "/f { 1 { f } repeat } def f", "/f { { f } stopped } def f"] {
         assert!(import(&super::tests::eps(body)).is_err(), "{body}");
@@ -920,12 +1122,226 @@ fn gradients_stitched_from_linear_pieces_keep_or_sample_their_stops() {
              /Functions [ {pieces} {{ F }} repeat ] /Bounds [ 1 1 {bounds} {{ {pieces} div }} for ] >> >> shfill"
         )
     };
-    // A few pieces: the bounds are kept exactly as stops (three bounds -> five stops with the ends).
-    assert_eq!(stitch_stops(&stitched(3)), vec![0.0, 0.25, 0.5, 0.75, 1.0]);
-    // At the cap (1024 bounds, 1025 pieces) the 1024 bounds and the two ends are all kept.
-    assert_eq!(stitch_stops(&stitched(1024)).len(), 1026);
+    // A few pieces: the bounds are kept exactly as stops. Each piece runs from 0 to 1, so at every
+    // bound the colour jumps: two stops there (three bounds -> eight stops with the ends).
+    assert_eq!(stitch_stops(&stitched(3)), vec![0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0]);
+    // At the cap (1024 bounds, 1025 pieces) the 1024 bounds (two stops each) and the two ends are
+    // all kept.
+    assert_eq!(stitch_stops(&stitched(1024)).len(), 2 * 1024 + 2);
     // One past it (1025 bounds, 1026 pieces) the function is sampled instead.
     assert_eq!(stitch_stops(&stitched(1025)).len(), 33);
+}
+
+/// The colors between the stops of a gradient in two inks have a budget of their own. A tint
+/// transform that runs longer between the stops than the whole program may costs the gradient
+/// those colors, and the rest of the page is still read.
+#[test]
+fn a_tint_transform_that_runs_too_long_between_the_stops_of_a_gradient_keeps_the_rest_of_the_page() {
+    let r = read(
+        "<< /ShadingType 2 /ColorSpace [/DeviceN [(Navy Ink) cvn (Moss Ink) cvn] /DeviceRGB \
+         { pop dup 0.4 gt 1 index 0.6 lt and { 1000000000 { 0 pop } repeat } if 0 0 }] /Coords [0 0 100 0] \
+         /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0] /C1 [0 1] /N 1 >> >> shfill 0 0 10 10 rectfill",
+    );
+    assert!(r.warnings.iter().any(|w| w == super::graphics::CURVES_CUT), "{:?}", r.warnings);
+    let o = objects(&r.document);
+    let [gradient, rect] = o.as_slice() else { panic!("the gradient and the rectangle: {o:?}") };
+    let size = bounds(rect).size();
+    assert!((size.width - 10.0).abs() < 1e-6 && (size.height - 10.0).abs() < 1e-6, "{size:?}");
+    let Some(Paint::Gradient(g)) = fill(gradient) else { panic!("{gradient:?}") };
+    let colors: Vec<Color> = g.gradient.stops.iter().map(|s| s.color).collect();
+    assert_eq!(colors, [Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 0.0)]);
+}
+
+/// `shfill` of a gradient in two inks whose tint transform runs `middle` for the colors in the
+/// middle, not for those of the two ends.
+fn shfill_with(middle: &str) -> String {
+    format!(
+        "<< /ShadingType 2 /ColorSpace [/DeviceN [(Navy Ink) cvn (Moss Ink) cvn] /DeviceRGB \
+         {{ pop dup 0.4 gt 1 index 0.6 lt and {{ {middle} }} if 0 0 }}] /Coords [0 0 100 0] \
+         /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0] /C1 [0 1] /N 1 >> >> shfill"
+    )
+}
+
+/// The width of the last object of `program`, whose gradient warned that its colors may differ.
+fn last_width_after_a_cut_gradient(program: &str) -> f64 {
+    let r = read(program);
+    assert!(r.warnings.iter().any(|w| w == super::graphics::CURVES_CUT), "{program}: {:?}", r.warnings);
+    bounds(objects(&r.document).last().unwrap()).width()
+}
+
+/// The colors between the stops are extra work of the reader, so what a tint transform does for
+/// them beyond working out a color doesn't happen: it draws nothing, also when it catches errors,
+/// and leaves the operands and the open `save` of the program alone.
+#[test]
+fn a_tint_transform_draws_nothing_and_leaves_operands_and_saves_for_the_colors_between_the_stops() {
+    let forever = "1000000000 { 0 pop } repeat";
+    let kept = "/kept 1 array def kept 0 save put";
+    for program in [
+        format!("{} 0 0 10 10 rectfill", shfill_with(&format!("75 10 20 20 rectfill {forever}"))),
+        format!("{} 0 0 10 10 rectfill", shfill_with("75 10 20 20 rectfill")),
+        format!("{} 0 0 10 10 rectfill", shfill_with("{ 75 10 20 20 rectfill } stopped pop")),
+        format!("0 0 10 10 {} rectfill", shfill_with(&format!("clear {forever}"))),
+        format!("{kept} {} kept 0 get restore 0 0 10 10 rectfill", shfill_with(&format!("kept 0 get restore {forever}"))),
+        format!("{kept} {} kept 0 get restore 0 0 10 10 rectfill", shfill_with("kept 0 get restore")),
+    ] {
+        let r = read(&program);
+        assert!(r.warnings.iter().any(|w| w == super::graphics::CURVES_CUT), "{program}: {:?}", r.warnings);
+        clean(&r);
+        let widths: Vec<f64> = objects(&r.document).iter().skip(1).map(|n| bounds(n).width()).collect();
+        assert!(matches!(widths[..], [w] if (w - 10.0).abs() < 1e-6), "{program}: only the rectangle after the gradient: {widths:?}");
+    }
+}
+
+/// A tint transform that gets to its end for the colors between the stops leaves nothing behind
+/// either: dictionaries, arrays, strings, the operands and the numbers `rand` gives are what they
+/// were. `cond` is true after the gradient only then.
+#[test]
+fn a_tint_transform_leaves_values_as_they_were_after_the_colors_between_the_stops() {
+    for (before, middle, cond) in [
+        ("/n 10 def", "/n n 1 add def", "n 10 eq"),
+        ("/n 10 def", "/m 1 def", "/m where { pop false } { true } ifelse"),
+        ("/a [10 20] def", "a 0 a 0 get 1 add put a 1 [7] putinterval", "a 0 get 10 eq a 1 get 20 eq and"),
+        ("/a [10 20] def", "1 2 a astore pop [3 4] a copy pop", "a 0 get 10 eq a 1 get 20 eq and"),
+        ("/s (abc) def", "s 0 65 put s 1 (Z) putinterval 12 s cvs pop (xyz) s copy pop", "s (abc) eq"),
+        // It does so for each color: the second one doesn't find what the first one changed.
+        ("/n 10 def", "/n n 1 add def n 11 ne { stop } if", "n 10 eq"),
+        // The room a dictionary has shows too.
+        ("/d 1 dict def d 0 1 put /room d maxlength def", "0 1 99 { d exch 1 put } for", "d maxlength room eq"),
+        ("/seed 5 srand rrand def", "rand pop", "rrand seed eq"),
+        ("1 2", "clear 8 9 0", "2 eq exch 1 eq and"),
+        // The operands of the program are under the transform's own, as they are at the stops.
+        ("1 2", "1 index 2 ne { stop } if", "2 eq exch 1 eq and"),
+    ] {
+        let program = format!("{before} {} {cond} {{ 0 0 10 10 rectfill }} if", shfill_with(middle));
+        let r = read(&program);
+        clean(&r);
+        assert!(!r.warnings.iter().any(|w| w == super::graphics::CURVES_CUT), "{program}: {:?}", r.warnings);
+        assert_eq!(objects(&r.document).len(), 2, "{program}");
+    }
+}
+
+/// A tint transform doesn't read the program's own file for the colors between the stops: the
+/// program would go on after the part that was read.
+#[test]
+fn a_tint_transform_does_not_read_the_file_for_the_colors_between_the_stops() {
+    let program = format!("{} 0 0 10 10 rectfill", shfill_with("currentfile 20 string readstring pop pop"));
+    let width = last_width_after_a_cut_gradient(&program);
+    assert!((width - 10.0).abs() < 1e-6, "{width}");
+}
+
+/// Nor does the function of the shading, when the tint transform gives it samples that wait in the
+/// program's own file: the transform does so at the last stop, and the rectangle after the gradient
+/// is part of those samples.
+#[test]
+fn a_function_does_not_read_the_file_for_the_colors_between_the_stops() {
+    let program = "/pending currentfile 0 (%end) /SubFileDecode filter def \
+                   /fn << /FunctionType 0 /Domain [0 1] /Range [0 1 0 1] /Size [2] /BitsPerSample 8 /DataSource <FF0000FF> >> def \
+                   << /ShadingType 2 /ColorSpace [/DeviceN [(Navy Ink) cvn (Moss Ink) cvn] /DeviceRGB \
+                   { pop dup 0 eq { fn /DataSource pending put } if 0 0 }] /Coords [0 0 100 0] /Function fn >> shfill\n\
+                   0 0 10 10 rectfill\n%end\n";
+    let width = last_width_after_a_cut_gradient(program);
+    assert!((width - 10.0).abs() < 1e-6, "{width}");
+}
+
+/// What a tint transform makes for the colors between the stops counts against the memory they
+/// have, whichever operator makes it: each of these asks for more than there is.
+#[test]
+fn a_tint_transform_that_makes_too_much_keeps_the_stops_of_the_gradient() {
+    for (before, middle) in [
+        ("/zeros [ 65536 { 0 } repeat ] def", "64 { [ zeros aload pop ] pop } repeat"),
+        ("/zeros [ 65536 { 0 } repeat ] def", "64 { zeros aload pop 65536 packedarray pop } repeat"),
+        ("/zeros [ 65536 { 0 } repeat ] def", "100 { << zeros aload pop >> pop } repeat"),
+        ("/text 4194304 string def", "32 { text { pop exit } forall } repeat"),
+        ("/table 8192 dict def 0 1 8191 { table exch 0 put } for", "400 { table { pop pop exit } forall } repeat"),
+        ("/table 8192 dict def 0 1 8191 { table exch 0 put } for 0 1 8191 { table exch undef } for", "400 { table 1 dict copy pop } repeat"),
+        // The keys that strings make, in a dictionary and in `<< >>`.
+        ("/text 4194304 string def", "32 { text 0 def } repeat"),
+        ("/text 4194304 string def", "32 { << text 0 >> pop } repeat"),
+        // A string that runs stops at once here.
+        ("/text 4194304 string def text 0 (stop ) putinterval", "32 { text cvx stopped pop } repeat"),
+    ] {
+        let width = last_width_after_a_cut_gradient(&format!("{before} {} 0 0 10 10 rectfill", shfill_with(middle)));
+        assert!((width - 10.0).abs() < 1e-6, "{middle}: {width}");
+    }
+}
+
+/// Each copy of a string of 4 MiB counts once against that memory: two of them for each of the seven
+/// colors in the middle fit.
+#[test]
+fn a_string_copied_between_the_stops_of_a_gradient_counts_once() {
+    for middle in ["text 0 def", "<< text 0 >> pop", "text cvx stopped pop", "text { pop exit } forall"] {
+        let program = format!("/text 4194304 string def text 0 (stop ) putinterval {}", shfill_with(&format!("2 {{ {middle} }} repeat")));
+        let r = read(&program);
+        assert!(!r.warnings.iter().any(|w| w == super::graphics::CURVES_CUT), "{middle}: {:?}", r.warnings);
+    }
+}
+
+/// A full dictionary moves all its entries to a larger table for one more, and back for the next
+/// color, so that counts too. The program stops filling it when its table has no room left.
+#[test]
+fn a_tint_transform_that_grows_a_full_dictionary_for_each_color_runs_out_of_its_budget() {
+    let program = format!(
+        "/table 1 dict def /n 0 def {{ table n 0 put /n n 1 add def n 200000 ge table length table maxlength eq and {{ exit }} if }} loop \
+         {} 0 0 10 10 rectfill",
+        shfill_with("table (new) 0 put")
+    );
+    let width = last_width_after_a_cut_gradient(&program);
+    assert!((width - 10.0).abs() < 1e-6, "{width}");
+}
+
+/// Painting a gradient reads the arrays of the shading and of its function, so long ones count
+/// against the operations a program may run: a Domain of 16,384 numbers as about 1,000 for each paint.
+#[test]
+fn the_long_arrays_of_a_gradient_count_against_the_operation_budget() {
+    for (shading, function) in [("[0 1]", "wide"), ("wide", "[0 1]")] {
+        let r = super::interp::with_ops_limit(20_000, || {
+            read(&format!(
+                "/wide 16384 array def wide 0 0 put wide 1 1 put /sh << /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 100 0] \
+                 /Domain {shading} /Function << /FunctionType 2 /Domain {function} /C0 [0] /C1 [1] /N 1 >> >> def 60 {{ sh shfill }} repeat"
+            ))
+        });
+        assert!(r.warnings.iter().any(|w| w.contains("the program runs too long")), "{shading} {function}: {:?}", r.warnings);
+    }
+}
+
+/// A tint transform that changes the graphics state or takes a dictionary off the stack leaves
+/// them as they were before the gradient, also when it is stopped before it puts them back.
+#[test]
+fn a_stopped_tint_transform_leaves_the_graphics_state_and_the_dictionary_stack() {
+    let forever = "1000000000 { 0 pop } repeat";
+    let scaled = shfill_with(&format!("2 2 scale {forever} 0.5 0.5 scale"));
+    // The states saved before the gradient are there for the program's own `grestore`.
+    let all = shfill_with(&format!("grestoreall {forever}"));
+    let ended = shfill_with(&format!("end {forever} mine begin"));
+    for program in [
+        format!("{scaled} 0 0 10 10 rectfill"),
+        format!("gsave 2 2 scale gsave 2 2 scale {all} grestore 0 0 5 5 rectfill"),
+        format!("/mine 1 dict def mine begin /w 10 def {ended} 0 0 w 10 rectfill"),
+    ] {
+        let width = last_width_after_a_cut_gradient(&program);
+        assert!((width - 10.0).abs() < 1e-6, "{program}: {width}");
+    }
+}
+
+/// A `def` that finds no memory left to note the old value changes nothing, so a tint transform
+/// stopped there leaves the dictionaries as they were.
+#[test]
+fn a_tint_transform_that_runs_out_of_memory_in_a_def_leaves_the_dictionaries() {
+    // The strings leave room for some of the entries only.
+    let fill = shfill_with("15 { 4194304 string pop } repeat 0 { dup 1 def 1 add } loop");
+    let program = format!("/before 0 def /before userdict length def {fill} 0 0 userdict length before sub 1 add 10 rectfill");
+    let width = last_width_after_a_cut_gradient(&program);
+    assert!((width - 1.0).abs() < 1e-6, "{width}");
+}
+
+/// A gradient that a tint transform draws while its own gradient is sampled is not made, so it
+/// can't take from the budget a second time: `n` counts the colors worked out for it.
+#[test]
+fn a_gradient_drawn_by_a_tint_transform_does_not_spend_the_budget_again() {
+    let inner = shfill_with("/n n 1 add def");
+    let program = format!("/n 0 def {} 0 0 n 1 add 10 rectfill", shfill_with(&inner));
+    let width = last_width_after_a_cut_gradient(&program);
+    assert!((width - 1.0).abs() < 1e-6, "{width}");
 }
 
 /// A malformed stitching function with a single piece but thousands of bounds is sampled, not
@@ -1048,7 +1464,296 @@ fn restore_puts_dictionaries_back() {
     // A save restored (itself, or through an outer one) is no longer valid: `invalidrestore`.
     super::tests::check("save dup restore { restore } stopped");
     super::tests::check("save save exch restore { restore } stopped");
+    // Nor does a later `save` make it valid: an array keeps it, as `restore` leaves arrays alone.
+    super::tests::check("/kept 1 array def kept 0 save put kept 0 get restore save pop { kept 0 get restore } stopped");
     // `cachestatus` gives a device's cache sizes; its last, the most bytes one cached glyph may
     // take, is positive (chapter 8), and programs divide by it.
     super::tests::check("cachestatus 7 1 roll 6 { pop } repeat 0 gt");
+}
+
+/// #3567: what a `filter` decodes counts against the memory budget, not just its input. A
+/// small string that inflates to 16 MiB, decoded over and over (each result dropped), ends
+/// the program; a single one does not.
+#[test]
+fn filter_output_counts_against_the_memory_budget() {
+    fn hex(data: &[u8]) -> String {
+        data.iter().map(|b| format!("{b:02x}")).collect()
+    }
+    let z = hex(&deflate(&vec![0u8; 16 << 20]));
+    let once = import(&file("t", &format!("/z <{z}> def z /FlateDecode filter pop 0 0 1 1 rectfill"))).unwrap();
+    assert!(once.warnings.iter().all(|w| !w.contains("memory")), "{:?}", once.warnings);
+    let many = import(&file("t", &format!("/z <{z}> def 100 {{ z /FlateDecode filter pop }} repeat 0 0 1 1 rectfill")));
+    let Err(err) = many else { panic!("the budget ends the program") };
+    assert!(err.contains("too much memory"), "{err}");
+}
+
+/// A shading painted with `shfill` and not extended paints only between its ends: an axial one
+/// between the lines through them across its axis, a radial one from a point over its circles
+/// (PLRM 3rd ed. §4.9.3: `Extend` is `[false false]` by default). Extended both ways it paints
+/// the whole clip.
+#[test]
+fn shadings_not_extended_paint_only_between_their_ends() {
+    let shade = |kind: u8, coords: &str, extend: &str| {
+        let r = read(&format!(
+            "<< /ShadingType {kind} /ColorSpace /DeviceRGB /Coords [{coords}] {extend} \
+             /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> shfill"
+        ));
+        let n = all(&r.document).into_iter().find(|n| matches!(fill(n), Some(Paint::Gradient(_)))).expect("a gradient fill");
+        bounds(&n)
+    };
+    // Axial, from x 10 to 90 (and its reflection in y: the document's y runs down).
+    let b = shade(2, "10 0 90 0", "");
+    assert!(near(b, Rect::new(10.0, 0.0, 90.0, 100.0)), "{b:?}");
+    let b = shade(2, "10 0 90 0", "/Extend [false true]");
+    assert!(near(b, Rect::new(10.0, 0.0, 100.0, 100.0)), "{b:?}");
+    let b = shade(2, "10 0 90 0", "/Extend [true true]");
+    assert!(near(b, Rect::new(0.0, 0.0, 100.0, 100.0)), "{b:?}");
+    // Radial from the centre point to a circle of radius 30.
+    let b = shade(3, "50 50 0 50 50 30", "");
+    assert!((b.width() - 60.0).abs() < 0.5 && (b.height() - 60.0).abs() < 0.5 && (b.center().x - 50.0).abs() < 0.5, "{b:?}");
+    // Its circle is cut to a polygon whose sides lie within 0.01 pt of it, also for a large one.
+    let r = read(
+        "<< /ShadingType 3 /ColorSpace /DeviceRGB /Coords [50 50 0 50 50 45] \
+         /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> shfill",
+    );
+    let n = all(&r.document).into_iter().find(|n| matches!(fill(n), Some(Paint::Gradient(_)))).expect("a gradient fill");
+    let NodeKind::Path { path, .. } = &n.kind else { panic!("{n:?}") };
+    let ring: Vec<Point> = path.subpaths.iter().flat_map(|s| s.anchors.iter().map(|a| a.p)).collect();
+    let centre = Point::new(50.0, 50.0);
+    for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+        assert!((a.distance(centre) - 45.0).abs() < 1e-6, "{a:?}");
+        assert!(a.midpoint(*b).distance(centre) > 45.0 - 0.01, "{a:?} {b:?}");
+    }
+    // Stretched 4 times across and squashed to a quarter down (areas unchanged), the sides still
+    // lie within 0.01 pt of the ellipse it becomes.
+    let r = read(
+        "50 50 translate 4 0.25 scale << /ShadingType 3 /ColorSpace /DeviceRGB /Coords [0 0 0 0 0 10] \
+         /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> shfill",
+    );
+    let n = all(&r.document).into_iter().find(|n| matches!(fill(n), Some(Paint::Gradient(_)))).expect("a gradient fill");
+    let NodeKind::Path { path, .. } = &n.kind else { panic!("{n:?}") };
+    let sides = path.subpaths.iter().map(|s| s.anchors.len()).sum::<usize>();
+    // A side of a regular polygon in the circle lies 1 - cos(pi / sides) of the radius inside it;
+    // stretched to 40 pt across, that is at most 0.01 pt.
+    assert!(40.0 * (1.0 - (std::f64::consts::PI / sides as f64).cos()) <= 0.01 + 1e-9, "{sides} sides");
+    let b = shade(3, "50 50 0 50 50 30", "/Extend [true true]");
+    assert!(near(b, Rect::new(0.0, 0.0, 100.0, 100.0)), "{b:?}");
+
+    // Axial along y, and extended at its start only.
+    let b = shade(2, "0 20 0 70", "");
+    assert!(near(b, Rect::new(0.0, 30.0, 100.0, 80.0)), "{b:?}");
+    let b = shade(2, "10 0 90 0", "/Extend [true false]");
+    assert!(near(b, Rect::new(0.0, 0.0, 90.0, 100.0)), "{b:?}");
+    // Diagonal: from (60, 60) to (90, 90) it paints where x + y lies from 120 to 180, a strip
+    // across the square's top-right corner whose own corners are cut off.
+    let r = read(
+        "<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [60 60 90 90] \
+         /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> shfill",
+    );
+    let n = all(&r.document).into_iter().find(|n| matches!(fill(n), Some(Paint::Gradient(_)))).expect("a gradient fill");
+    assert!(near(bounds(&n), Rect::new(20.0, 0.0, 100.0, 80.0)), "{:?}", bounds(&n));
+    let NodeKind::Path { path, .. } = &n.kind else { panic!("{n:?}") };
+    for a in path.subpaths.iter().flat_map(|s| s.anchors.iter()) {
+        // Back in PostScript's y-up space.
+        let s = a.p.x + (100.0 - a.p.y);
+        assert!((120.0 - 1e-6..=180.0 + 1e-6).contains(&s), "{a:?}");
+    }
+    // The current transformation turns the axis: rotated a quarter turn about the centre, an axis
+    // from -40 to 40 along x runs up the page from y 10 to 90.
+    let r = read(
+        "50 50 translate 90 rotate << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [-40 0 40 0] \
+         /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> shfill",
+    );
+    let n = all(&r.document).into_iter().find(|n| matches!(fill(n), Some(Paint::Gradient(_)))).expect("a gradient fill");
+    assert!(near(bounds(&n), Rect::new(0.0, 10.0, 100.0, 90.0)), "{:?}", bounds(&n));
+    // Radial from a point off the circle's centre covers the hull of that point and the circle.
+    let b = shade(3, "20 50 0 60 50 30", "");
+    assert!((b.x0 - 20.0).abs() < 0.5 && (b.x1 - 90.0).abs() < 0.5 && (b.y0 - 20.0).abs() < 0.5 && (b.y1 - 80.0).abs() < 0.5, "{b:?}");
+    // Radial shadings this doesn't bound (extended at one end, or starting from a circle) still
+    // paint the whole area.
+    for (coords, extend) in [("50 50 0 50 50 30", "/Extend [true false]"), ("50 50 0 50 50 30", "/Extend [false true]"), ("50 50 10 50 50 30", "")] {
+        let b = shade(3, coords, extend);
+        assert!(near(b, Rect::new(0.0, 0.0, 100.0, 100.0)), "{coords} {extend}: {b:?}");
+    }
+}
+
+/// A sampled function of one input in an axial shading: interpolated linearly, its gradient has a
+/// stop at every sample (exact, not sampled evenly); with `Order 3` it is a cubic through the
+/// samples (PLRM 3rd ed. §3.10.1, Table 3.36), kept in its range.
+#[test]
+fn sampled_functions_interpolate_linearly_or_by_cubics() {
+    let shading = |order: &str| {
+        let r = read(&format!(
+            "<< /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 100 0] /Function << /FunctionType 0 /Domain [0 1] \
+             /Range [0 1] /Size [4] /BitsPerSample 8 {order} /DataSource <00ffff00> >> >> shfill"
+        ));
+        let Some(Paint::Gradient(g)) = all(&r.document).into_iter().find_map(|n| fill(&n).cloned()) else { panic!("no gradient") };
+        g.gradient.stops.iter().map(|s| (s.offset, s.color.to_rgb_uncalibrated()[0])).collect::<Vec<_>>()
+    };
+    let linear = shading("");
+    assert_eq!(linear.len(), 4, "{linear:?}");
+    for ((t, v), (et, ev)) in linear.iter().zip([(0.0, 0.0), (1.0 / 3.0, 1.0), (2.0 / 3.0, 1.0), (1.0, 0.0)]) {
+        assert!((t - et).abs() < 1e-4 && (v - ev).abs() < 1e-3, "{linear:?}");
+    }
+    // Sampled evenly; at 3/32 (0.28 of the way from the first sample to the second) the cubic
+    // through 0, 0, 1 and 1 (the first sample repeated before it) is 0.237, where a straight line
+    // would be 0.281. Between the two white samples it would overshoot past 1, and is kept at 1.
+    let cubic = shading("/Order 3");
+    let at = |t: f32| cubic.iter().find(|s| (s.0 - t).abs() < 1e-4).map(|s| s.1);
+    assert!(at(3.0 / 32.0).is_some_and(|v| (v - 0.237).abs() < 0.01), "{cubic:?}");
+    assert!(cubic.iter().all(|s| (0.0..=1.0).contains(&s.1)), "{cubic:?}");
+    assert!(cubic.iter().any(|s| s.1 == 1.0), "{cubic:?}");
+}
+
+/// A Type 3 radial shading whose start circle is larger than its end circle (`r0 > r1`) uses the
+/// outer circle for its gradient extent and `shading_extent`, places the focal point at the cone
+/// apex when off-center with a non-zero inner radius, and orders stops monotonically from inner
+/// (`t = 1`) to outer (`t = 0`), including stitched hard color transitions.
+#[test]
+fn decreasing_radial_shading_uses_outer_extent_cone_apex_and_monotonic_stops() {
+    // 1. Circle (50, 50, r=30) shrinking to point (50, 50, r=0), unextended.
+    let r = read(
+        "<< /ShadingType 3 /ColorSpace /DeviceRGB /Coords [50 50 30 50 50 0] \
+         /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> shfill",
+    );
+    let n = all(&r.document).into_iter().find(|n| matches!(fill(n), Some(Paint::Gradient(_)))).expect("a gradient fill");
+    let b = bounds(&n);
+    assert!((b.width() - 60.0).abs() < 0.5 && (b.height() - 60.0).abs() < 0.5 && (b.center().x - 50.0).abs() < 0.5, "extent {b:?}");
+    let Some(Paint::Gradient(g)) = fill(&n) else { panic!("expected gradient fill") };
+    let geom = g.geom.as_ref().expect("radial geom");
+    assert!((geom.start.distance(Point::new(50.0, 50.0))) < 1e-4, "start {:?}", geom.start);
+    assert!((geom.end.distance(geom.start) - 30.0).abs() < 1e-4, "radius {:?}", geom.end);
+    assert_eq!(g.gradient.stops.len(), 2);
+    assert!((g.gradient.stops[0].offset - 0.0).abs() < 1e-4 && g.gradient.stops[0].color.to_rgb_uncalibrated()[2] > 0.99);
+    assert!((g.gradient.stops[1].offset - 1.0).abs() < 1e-4 && g.gradient.stops[1].color.to_rgb_uncalibrated()[0] > 0.99);
+
+    // 2. Non-concentric decreasing shading: outer (50, 50, r=40), inner (60, 50, r=10).
+    // Cone apex = (60, 50) + (10, 0) * (10 / 30) = (63.3333..., 50); stops run from 0.25 to 1.0.
+    let r = read(
+        "<< /ShadingType 3 /ColorSpace /DeviceRGB /Coords [50 50 40 60 50 10] \
+         /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> shfill",
+    );
+    let Some(Paint::Gradient(g)) = all(&r.document).into_iter().find_map(|n| fill(&n).cloned()) else { panic!("no gradient") };
+    let geom = g.geom.as_ref().expect("radial geom");
+    assert!((geom.start.distance(Point::new(50.0, 50.0))) < 1e-4, "start {:?}", geom.start);
+    assert!((geom.end.distance(geom.start) - 40.0).abs() < 1e-4, "radius {:?}", geom.end);
+    let focal = geom.focal_point();
+    assert!((focal.x - (60.0 + 10.0 / 3.0)).abs() < 1e-3 && (focal.y - 50.0).abs() < 1e-3, "focal {focal:?}");
+    assert_eq!(g.gradient.stops.len(), 2);
+    assert!((g.gradient.stops[0].offset - 0.25).abs() < 1e-4 && g.gradient.stops[0].color.to_rgb_uncalibrated()[2] > 0.99);
+    assert!((g.gradient.stops[1].offset - 1.0).abs() < 1e-4 && g.gradient.stops[1].color.to_rgb_uncalibrated()[0] > 0.99);
+
+    // 3. Stitched decreasing shading: red on t in [0, 0.5) (outer), blue on t in [0.5, 1] (inner).
+    // In monotonic outer-going order, stops at 0.5 must place blue (inner side) ahead of red (outer side).
+    let r = read(
+        "<< /ShadingType 3 /ColorSpace /DeviceRGB /Coords [50 50 40 50 50 0] \
+         /Function << /FunctionType 3 /Domain [0 1] /Bounds [0.5] /Encode [0 1 0 1] \
+           /Functions [ \
+             << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [1 0 0] /N 1 >> \
+             << /FunctionType 2 /Domain [0 1] /C0 [0 0 1] /C1 [0 0 1] /N 1 >> \
+           ] >> >> shfill",
+    );
+    let Some(Paint::Gradient(g)) = all(&r.document).into_iter().find_map(|n| fill(&n).cloned()) else { panic!("no gradient") };
+    let stops: Vec<(f32, [f32; 3])> = g.gradient.stops.iter().map(|s| (s.offset, s.color.to_rgb_uncalibrated())).collect();
+    assert_eq!(stops.len(), 4, "{stops:?}");
+    assert!((stops[0].0 - 0.0).abs() < 1e-4 && stops[0].1[2] > 0.99, "{stops:?}");
+    assert!((stops[1].0 - 0.5).abs() < 1e-4 && stops[1].1[2] > 0.99, "{stops:?}");
+    assert!((stops[2].0 - 0.5).abs() < 1e-4 && stops[2].1[0] > 0.99, "{stops:?}");
+    assert!((stops[3].0 - 1.0).abs() < 1e-4 && stops[3].1[0] > 0.99, "{stops:?}");
+}
+
+/// The first gradient fill `program` paints, and the bounds of the art it fills.
+fn shaded(program: &str) -> (GradientPaint, Rect) {
+    let r = read(program);
+    let n = all(&r.document).into_iter().find(|n| matches!(fill(n), Some(Paint::Gradient(_)))).expect("a gradient fill");
+    let Some(Paint::Gradient(g)) = fill(&n) else { panic!("{n:?}") };
+    ((**g).clone(), bounds(&n))
+}
+
+/// The coordinates of an axial shading are its two points (`[x0 y0 x1 y1]`), not a radial one's
+/// circles: the gradient runs from the first point to the second.
+#[test]
+fn an_axial_shading_runs_between_its_two_points() {
+    let (g, _) = shaded(
+        "<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [10 20 90 70] \
+         /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> shfill",
+    );
+    let geom = g.geom.expect("a placed gradient");
+    // The document's y runs down from the top of the 100 pt page.
+    assert!(geom.start.distance(Point::new(10.0, 80.0)) < 1e-6, "{geom:?}");
+    assert!(geom.end.distance(Point::new(90.0, 30.0)) < 1e-6, "{geom:?}");
+}
+
+/// The circles of a radial shading come in either order: drawn from its outer circle inwards with
+/// its colors turned around, it gives the gradient and the painted area it gives from its inner
+/// circle outwards.
+#[test]
+fn a_radial_shading_reads_the_same_from_either_circle() {
+    // Red to blue over the first quarter from the inner circle, then green.
+    let outwards = "/Bounds [0.25] /Encode [0 1 0 1] /Functions [ \
+        << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> \
+        << /FunctionType 2 /Domain [0 1] /C0 [0 1 0] /C1 [0 1 0] /N 1 >> ]";
+    let inwards = "/Bounds [0.75] /Encode [0 1 0 1] /Functions [ \
+        << /FunctionType 2 /Domain [0 1] /C0 [0 1 0] /C1 [0 1 0] /N 1 >> \
+        << /FunctionType 2 /Domain [0 1] /C0 [0 0 1] /C1 [1 0 0] /N 1 >> ]";
+    let shade = |from: &str, to: &str, function: &str| {
+        shaded(&format!(
+            "<< /ShadingType 3 /ColorSpace /DeviceRGB /Coords [{from} {to}] \
+             /Function << /FunctionType 3 /Domain [0 1] {function} >> >> shfill"
+        ))
+    };
+    // A point at the center, a point off it, a point outside the circle, and a ring off center.
+    for (inner, outer) in [("50 50 0", "50 50 40"), ("60 50 0", "50 50 40"), ("5 50 0", "60 50 30"), ("60 50 10", "50 50 40")] {
+        let ((a, a_area), (b, b_area)) = (shade(inner, outer, outwards), shade(outer, inner, inwards));
+        let (ga, gb) = (a.geom.expect("a placed gradient"), b.geom.expect("a placed gradient"));
+        assert!(ga.start.distance(gb.start) < 1e-6 && ga.end.distance(gb.end) < 1e-6, "{inner}: {ga:?} {gb:?}");
+        assert!(ga.focal_point().distance(gb.focal_point()) < 1e-6, "{inner}: {ga:?} {gb:?}");
+        assert!(near(a_area, b_area), "{inner}: {a_area:?} {b_area:?}");
+        assert_eq!(a.gradient.stops.len(), 4, "{inner}: {:?}", a.gradient.stops);
+        assert_eq!(b.gradient.stops.len(), 4, "{inner}: {:?}", b.gradient.stops);
+        for (s, t) in a.gradient.stops.iter().zip(&b.gradient.stops) {
+            assert!((s.offset - t.offset).abs() < 1e-5, "{inner}: {s:?} {t:?}");
+            assert!(s.color.to_rgb().iter().zip(t.color.to_rgb()).all(|(x, y)| (x - y).abs() < 1e-3), "{inner}: {s:?} {t:?}");
+        }
+    }
+    // A growing ring off center has its focal point at the apex of its cone too, not at the
+    // center of its inner circle.
+    let (g, _) = shade("60 50 10", "50 50 40", outwards);
+    let focal = g.geom.expect("a placed gradient").focal_point();
+    assert!(focal.distance(Point::new(60.0 + 10.0 / 3.0, 50.0)) < 1e-6, "{focal:?}");
+}
+
+/// A radial shading that extends past the smaller of two circles that don't hold each other colors
+/// the tip of their cone like that circle: it runs along the cone, between the trailing edges of
+/// the start and the end circle. It stays radial when it doesn't extend past its end circle, or
+/// when the smaller circle is inside the larger one but for its rim.
+#[test]
+fn a_radial_shading_extended_to_the_tip_of_its_cone_runs_along_it() {
+    let shade = |coords: &str, extend: &str| {
+        let (g, _) = shaded(&format!(
+            "<< /ShadingType 3 /ColorSpace /DeviceRGB /Coords [{coords}] /Extend [{extend}] \
+             /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> shfill"
+        ));
+        g
+    };
+    for (coords, extend, start, end) in [("30 50 20 60 50 10", "false true", 10.0, 50.0), ("60 50 10 30 50 20", "true true", 70.0, 50.0)] {
+        let g = shade(coords, extend);
+        assert_eq!(g.gradient.kind, GradientKind::Linear, "{coords}");
+        let geom = g.geom.expect("a placed gradient");
+        assert!(geom.start.distance(Point::new(start, 50.0)) < 1e-6 && geom.end.distance(Point::new(end, 50.0)) < 1e-6, "{coords}: {geom:?}");
+        let blue: Vec<(f32, bool)> = g.gradient.stops.iter().map(|s| (s.offset, s.color.to_rgb_uncalibrated()[2] > 0.99)).collect();
+        assert_eq!(blue, [(0.0, false), (1.0, true)], "{coords}");
+    }
+    for (coords, extend) in [("30 50 20 60 50 10", "true false"), ("60 50 10 30 50 20", "true false"), ("30 50 20 49.1 50 1", "false true")] {
+        assert_eq!(shade(coords, extend).gradient.kind, GradientKind::Radial, "{coords} {extend}");
+    }
+    // Its colors stay in the bands the matrix maps them to: here the cone runs up at 45 degrees
+    // and is flattened, and the gradient's vector is square to the flattened bands.
+    let (g, _) = shaded(
+        "[1 0 0 0.5 0 0] concat << /ShadingType 3 /ColorSpace /DeviceRGB /Coords [30 30 20 60 60 10] /Extend [false true] \
+         /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> shfill",
+    );
+    let geom = g.geom.expect("a placed gradient");
+    let (along, band) = (geom.end - geom.start, craft_geom::Vec2::new(1.0, 0.5));
+    assert!(along.hypot() > 1.0 && along.dot(band).abs() < 1e-6, "{geom:?}");
 }

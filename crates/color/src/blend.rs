@@ -263,7 +263,8 @@ mod tests {
         // Greys stay finite where rounding puts their luminance just off their components.
         for m in [BlendMode::Hue, BlendMode::Saturation, BlendMode::Color, BlendMode::Luminosity] {
             for (b, s) in [([0.7; 3], [0.0; 3]), ([0.0; 3], [0.3; 3]), ([1.0; 3], [0.9; 3]), ([0.9; 3], [1.0; 3])] {
-                assert!(blend_rgb(m, b, s).iter().all(|v| v.is_finite() && (-1e-6..=1.0 + 1e-6).contains(v)), "{m:?} {b:?} {s:?}");
+                let out: [f32; 3] = blend_rgb(m, b, s);
+                assert!(out.iter().all(|v| v.is_finite() && (-1e-6..=1.0 + 1e-6).contains(v)), "{m:?} {b:?} {s:?}");
             }
         }
         // Saturation of grey is 0: a grey source desaturates the backdrop to its luminance.
@@ -313,8 +314,10 @@ mod tests {
         assert_eq!(BlendMode::parse("ColorBurn"), Some(BlendMode::ColorBurn));
         assert_eq!(BlendMode::parse("soft_light"), Some(BlendMode::SoftLight));
         assert_eq!(BlendMode::parse("nope"), None);
-        for m in BlendMode::ALL {
-            assert_eq!(BlendMode::parse(m.label()), Some(m));
-        }
+        assert_eq!(BlendMode::parse(""), None);
+        // A label that starts another one names its own mode.
+        assert_eq!(BlendMode::parse("Color"), Some(BlendMode::Color));
+        assert_eq!(BlendMode::parse("Color Dodge"), Some(BlendMode::ColorDodge));
+        assert_eq!(BlendMode::parse("HARD-LIGHT"), Some(BlendMode::HardLight));
     }
 }

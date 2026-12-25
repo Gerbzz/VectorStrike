@@ -1,5 +1,32 @@
 # Development
 
+> **Last updated:** 2026-12-08 · **Change:** Tamil: Noto Sans Tamil is a `demand` web font, and the Tamil font names are in the script font list; previously: Fonts: the interface font stack is the framework's, set up by `ui_fonts()` and installed by `embed::install`; `theme::install_fonts` is gone and the `interface-fonts` feature changes nothing.
+> **Last updated:** 2026-11-12 · **Change:** Tests canonicalize temporary roots and normalize Windows verbatim prefixes before comparing preset refusal paths or probing a case-variant script folder (#6860); production access checks unchanged.
+> **Last updated:** 2026-11-12 · **Change:** minor (clipboard failure helper follows its Linux/BSD and test callers; previously: Hindi catalog and zero/one plural rule; desktop Devanagari fallback and optional craft-fonts UI face; native review pending).
+> **Last updated:** 2026-11-01 · **Change:** Linux: Automatic Linux Display Server opens the window through XWayland when a pen is attached on a Wayland session, so the pen draws (#4967); `VECTORCRAFT_NATIVE_WAYLAND=1` keeps Wayland unless Linux Display Server is set to X11.
+> **Last updated:** 2026-10-31 · **Change:** files opened while the app runs open in its window on Windows and Linux (#4892); `--new-instance`.
+> **Last updated:** 2026-10-29 · **Change:** Linux clipboard: the Flatpak on GNOME copies and pastes text through the core Wayland protocol.
+> **Last updated:** 2026-10-29 · **Change:** Linux clipboard: a clipboard that can't be opened is retried with a growing wait and logged once.
+> **Last updated:** 2026-10-25 · **Change:** Linux Wayland drag-and-drop note names eframe 0.37 (still on winit 0.30).
+> **Last updated:** 2026-10-23 · **Change:** Tests: cargo xtask test, one integration-test binary per crate, the dev profile's debug info.
+> **Last updated:** 2026-10-21 · **Change:** the interface faces as vectorcraft-ui-egui's `interface-fonts` feature, and `theme::install_fonts` for an embedder that draws the panels itself.
+> **Last updated:** 2026-10-21 · **Change:** leaving out the bundled fonts with the egui panels (vectorcraft-ui-egui's and vectorcraft-mcp's `bundled-fonts` features).
+> **Last updated:** 2026-10-14 · **Change:** leaving out the bundled fonts (`bundled-fonts` feature).
+> **Last updated:** 2026-10-14 · **Change:** document-font registration for all explicitly supplied faces.
+
+## Current workspace requirements (2026-12-22)
+
+The workspace manifest specifies Rust 1.100 and edition 2024.
+[`rust-toolchain.toml`](../rust-toolchain.toml) selects the stable
+channel with rustfmt, Clippy and the WebAssembly target. rustup does not update an
+installed stable by itself: run `rustup update stable` after a Rust release, so that
+your build and lints match the CI gate, which installs the newest stable in each run.
+[`Cargo.toml`](../Cargo.toml) declares egui and eframe 0.37 and the
+shared library and UI dependency revisions. The committed
+[`Cargo.lock`](../Cargo.lock) records the resolved dependency set.
+Use those files as the authority for the source checkout; older revision
+notes in this guide describe the configuration at the time of those changes.
+
 ## Web build
 
 `apps/vectorcraft-web` runs the same `VectorcraftApp` in the browser through eframe's web runner. The renderer is wgpu: WebGPU where the browser has it, WebGL2 otherwise. It is Rust only; the only JavaScript is the glue wasm-bindgen generates.
@@ -21,13 +48,21 @@ craft-fonts checkout adds the fonts the site serves beside the wasm: Trunk's `po
 
 Any static file server works for `dist/web`, for example `python3 -m http.server 8766` inside that directory. The release `.wasm` is about 17.5 MB, or 7.1 MB gzipped, so serve it with compression.
 
+On `wasm32-unknown-unknown`, the binary selects the random source for PDF encryption and the
+script engine. The web app, its separately built plug-in worker and the web panels enable
+`getrandom/wasm_js`. An engine embedder can supply its own [getrandom backend](https://docs.rs/getrandom/0.4.3/getrandom/#custom-backend)
+instead. Encrypted export fails if secure randomness is unavailable.
+
 URL flag: `?webgl` forces the WebGL2 backend.
 
 How the web shell (`apps/vectorcraft-web/src/web.rs`) differs from desktop:
 
 - **Open** sets `Services::open_async`, which shows `rfd::AsyncFileDialog`. The bytes arrive in `Services::inbox`, which the app drains every frame.
 - **Save / Save As / Export** go through `Services::download`: a Blob, an object URL and a temporary `<a download>`, all created from Rust. There is no save dialog, so the suggested name becomes the download name.
-- **Drag-and-drop:** `WebShell` takes the frame's `dropped_files` before the app sees them, reads each with `DroppedFile::bytes_async` and pushes the bytes into the inbox (files dropped on a canvas go to `Services::place_inbox` with their `place::DropAt`: the document they were dropped on, by uid, and the point; `VectorcraftApp::drop_target` decides from the position the page's drag events give). Desktop drags carry no position (winit 0.30 reports none, and the pointer position egui last had is stale), so the desktop app decides by kind: documents open, pictures and text are placed in the middle of the view. A file that arrives after another document became active still lands in its own document, which becomes active again; if that document closed meanwhile, the file is not placed and the status bar says so. (The app's synchronous drop path is compiled out on wasm32.)
+- **Hosted by a page** (`?host=parent` in an `<iframe>`, or `data-host="page"` on the canvas; `apps/vectorcraft-web/src/host.rs`): the page opens files in the app and gets what it saves and exports instead of downloads, by the host messages every Craft app's web build speaks (`craft-web-host`, storytold/craft-libs#358). The protocol for page authors is [web-embed.md](web-embed.md).
+- **Drag-and-drop:** `WebShell` takes the frame's `dropped_files` before the app sees them, reads each with `DroppedFile::bytes_async` and pushes the bytes into the inbox (files to be placed on a canvas go to `Services::place_inbox` with their `place::DropAt`: the document they were dropped on, by uid, and the point; `VectorcraftApp::drop_target` decides from the position the page's drag events give). Desktop drags carry no position (winit 0.30 reports none, and the pointer position egui last had is stale), so the desktop app decides by kind: documents open, pictures and text are placed in the middle of the view. On the web and the desktop, swatch and graphic style libraries, Libraries panel files, presets, plug-ins and shortcut sets open wherever they are dropped, as File › Open opens them (`io::opens_as`). A file that arrives after another document became active still lands in its own document, which becomes active again; if that document closed meanwhile, the file is not placed and the status bar says so. (The app's synchronous drop path is compiled out on wasm32.)
+- **Pen and touch input** (`apps/vectorcraft-web/src/pencil.rs`): the shell reads pen and finger Pointer Events itself, in the capture phase on the window, before eframe's touch and pointer handlers (which can't tell a pen from a finger and see each touch twice, as a pointer and as a touch event). Mouse and trackpad events stay eframe's, as do finger events until the first pen contact, preserving eframe's touch-only keyboard path. Pen buttons and event modifiers follow eframe's mappings. A pen drives egui's pointer and is a touch contact whose force is the pen's pressure; its coalesced events (an Apple Pencil reports up to 240 a second) reach the tool one by one with their pressure, pen tilt, barrel rotation and stylus wheel (`canvas::frame_moves`) when the device and browser expose those readings; holding it still opens the context menu (egui's long touch) and drops the tool's press. Fingers are touch contacts (pinch, two-finger pan, the undo and redo taps); the first one also drives the pointer, so it taps panels and menus. Once a pen has been seen in this page session (reset by reloading; no persistent storage), a finger never presses a tool on the canvas (`touch::finger_navigates_only`), and a pen landing cancels the fingers already down (palm rejection). The page itself doesn't scroll, zoom or select under touch (`touch-action: none`, `overscroll-behavior`), and the canvas stays inside the safe areas.
+- **Shortcuts the browser also has** (`apps/vectorcraft-web/src/keys.rs`): many of the app's Cmd and Ctrl chords are the browser's too (`Cmd+=`, `Cmd+-` and `Cmd+0` zoom the page, `Cmd+Z` undoes in the browser, in Safari Undo Close Tab, `Cmd+[` goes back, `Cmd+F` finds), and eframe lets most of them through. A capture listener on the window cancels the browser's action for a press the keymap in effect binds, the user's own shortcuts included (`shortcuts::runs_a_shortcut`, matched as the dispatcher matches it); egui still gets the key and runs the command. It acts only while the canvas or eframe's text input has the keyboard, and never on a plain or Shift press, an AltGr press (Windows reports it as Ctrl and Alt) or an IME's keys, which type; Cut, Copy and Paste stay the browser's, whose clipboard events carry the text, and so does Reload. Browsers keep a few chords from every page, which never reach it (Safari's `Cmd+L`, so New Layer's shortcut does nothing there; Chrome's `Cmd+T`, `Cmd+W`, `Cmd+N`): those still go to the browser. While the app has the keyboard, the page-zoom keys zoom the canvas instead; Preferences › User Interface › UI Scaling and the browser's View menu still scale the interface.
 - **Data Recovery** keeps its copies in `localStorage` (`vectorcraft-recovery/<area>/<name>`, shared by the site's tabs), so tabs can't lock their areas the way desktop apps lock a folder (`RecoveryStore::lock`). Each tab holds its area with a heartbeat it refreshes every minute and, where the browser has Web Locks (secure pages: `https://` or localhost), with a Web Lock named after the area (`apps/vectorcraft-web/src/locks.rs`, through `js_sys::Reflect` since web-sys has them only as an unstable API). The browser releases the lock only when the tab is gone, not while its timers are paused in the background, which a heartbeat can't tell apart (#367). `navigator.locks.query()` is asynchronous, so the shell keeps a snapshot refreshed every 10 seconds (taken once before the first frame); a snapshot older than a minute counts every area as held. An area is offered as a crash's leftovers only when no tab holds its lock and its heartbeat is older than three intervals. Without Web Locks a paused tab can still be taken for gone; it repairs that when it resumes: its next heartbeat (or recovery save) writes again the copies missing from its area, and a heartbeat newer than the one the other tab wrote taking the area over makes the area running again for that tab.
 - **Losing the graphics (#369):** the browser can drop the page's WebGPU device or WebGL context (a GPU reset, a driver update, too many tabs on the GPU; or a script calling `device.destroy()` / `WEBGL_lose_context.loseContext()`). The app goes on without it, so the shell watches for it: wgpu's device-lost callback for WebGPU, the canvas's `webglcontextlost` event for WebGL2. Both report to a `graphics::GraphicsLoss`, and the next frame of `WebShell::logic` handles it:
   1. `VectorcraftApp::graphics_lost` writes Data Recovery copies of the modified documents at once (to browser storage, also when Data Recovery is turned off).
@@ -45,8 +80,8 @@ How the web shell (`apps/vectorcraft-web/src/web.rs`) differs from desktop:
 
 The canvas is rasterized on the CPU (`vectorcraft-render`, vello_cpu); the GPU (wgpu, through eframe) only composites the canvas texture and draws the UI, so any GPU that can show the window will do. The desktop app picks the window's adapter itself (`apps/vectorcraft/src/gpu.rs`, eframe's `native_adapter_selector`) and logs every adapter it found and the one it uses.
 
-- **Order:** adapters that report they can't present to the window are never tried; then the one `WGPU_ADAPTER_NAME` names; hardware before software (llvmpipe, WARP); the native backends (Vulkan, Metal, DX12) before OpenGL; with Automatic, the GPU that drives a display, and among those the one that drives the primary display; then the power preference; then a GPU's DX12 adapter before its Vulkan one (Intel's Vulkan driver made the whole window flicker black, #545), keeping the system's order among equals.
-- **Windows backends:** Direct3D 12, falling back to OpenGL. Vulkan isn't started at all unless `WGPU_BACKEND` asks for it (`WGPU_BACKEND=vulkan`): creating a Vulkan instance loads every installed Vulkan driver into the process, and a faulty one (Intel's `igvk64.dll`, #806) crashed the app before its window appeared.
+- **Order:** adapters that report they can't present to the window are never tried; then the one `WGPU_ADAPTER_NAME` names; hardware before software (llvmpipe, WARP); the native backends (Vulkan, Metal, DX12) before OpenGL; with Automatic, the GPU the Wayland compositor draws with, then the GPU that drives a display, and among those the one that drives the primary display; then the power preference; then a GPU's DX12 adapter before its Vulkan one (Intel's Vulkan driver made the whole window flicker black, #545), keeping the system's order among equals.
+- **Windows backends:** Direct3D 12. OpenGL is listed beside it only when a start leaves an adapter out (a crash or a failed restart), when `WGPU_ADAPTER_NAME` names an adapter, or when Direct3D 12 lists no hardware adapter (Windows 7, or a GPU without a Direct3D 12 driver, which then draws through OpenGL rather than on the CPU with WARP): wgpu's OpenGL backend keeps a hidden window whose thread pumps no messages, and the app hung on a switch to another input language (#4150, gfx-rs/wgpu#10504). Vulkan isn't started at all unless `WGPU_BACKEND` asks for it (`WGPU_BACKEND=vulkan`): creating a Vulkan instance loads every installed Vulkan driver into the process, and a faulty one (Intel's `igvk64.dll`, #806) crashed the app before its window appeared. After a start that crashed while it listed the Direct3D 12 adapters, later starts list OpenGL's alone (see the crash bullet below).
 - **The GPU that drives the display.** A GPU without a monitor is the wrong one even when it says it can show the window: on a desktop with a Ryzen's integrated GPU (no monitor) and an NVIDIA card driving both monitors, power saving picked the integrated GPU, Windows had to present every frame across adapters, and the integrated GPU's driver reset under that: the graphics device was lost, or the desktop's compositor went down and every monitor stayed black for minutes (pdfcraft#378). So Automatic asks the system which GPU drives which display and puts that GPU first; the power preference only orders the rest, and decides alone where the system can't say.
   - **Windows:** `EnumDisplayDevices` (the display devices attached to the desktop, and the primary one), through the `winsafe` crate; the PCI ids in each device id are matched against wgpu's adapters. The registry doesn't tell a user which adapter drives a display, and WMI reports a resolution for a GPU without a monitor, so neither is used.
   - **Linux:** the connected connectors in `/sys/class/drm` and their cards' PCI ids; a built-in panel (`eDP`, `LVDS`, `DSI`) counts as the primary display.
@@ -54,11 +89,16 @@ The canvas is rasterized on the CPU (`vectorcraft-render`, vello_cpu); the GPU (
   - The log's first lines list the display GPUs (`display GPUs (PCI vendor:device): 10de:2204 (primary)`), every adapter with whether it drives a display, and the one drawn on and why (`drawing on NVIDIA GeForce RTX 3090 (Dx12, DiscreteGpu): it drives the primary display`). That is the first thing to look for in a black-window report.
 - **Preferences › Performance › Graphics Processor** (`gpuPreference`): `automatic` (the default), `lowPower` (Power Saving, the integrated GPU) or `highPerformance` (the discrete GPU). The adapter is chosen when the window opens, so a change applies after a restart. Power Saving and High Performance are the user's own choice and order by kind alone, without looking at the displays; so does `WGPU_POWER_PREF`.
   - **Automatic on Windows and macOS** is the GPU that drives the primary display, then power saving: the system shows frames from any GPU, and presenting frames rendered on a discrete GPU through the integrated one made the window flicker on some hybrid laptops (#306). On a hybrid laptop the integrated GPU drives the panel, so both rules agree.
+  - **Automatic under Wayland** puts the GPU the compositor draws with first: the compositor names it (the `main_device` of its linux-dmabuf feedback, protocol version 4; `apps/vectorcraft/src/compositor_gpu.rs`), and the log says `the compositor draws with 10de:25ac`. Which GPU drives a display only stands in for that, and can be wrong: on a hybrid laptop whose Hyprland ran on the NVIDIA GPU (`AQ_DRM_DEVICES`), the panel rule picked the Intel GPU behind the built-in panel, and the compositor showed nothing it drew, with no error, so neither the restart nor the first-frame watch below noticed. A compositor that doesn't say (linux-dmabuf older than version 4), or names a GPU no adapter matches, leaves the rules below in charge.
   - **Automatic on Linux and the BSDs** is the GPU that drives the panel or a monitor, then the system's order: Mesa's Vulkan device-select layer puts the GPU the desktop runs on first (the integrated one on hybrid laptops; `DRI_PRIME` and `MESA_VK_DEVICE_SELECT` steer it). A Wayland compositor may not accept frames from another GPU: on a desktop whose compositor ran on an NVIDIA GPU, rendering on the Ryzen's integrated GPU made KWin end the window's connection ("importing the supplied dmabufs failed") and 0.5.0 crashed at startup (#502).
   - 0.5.0 saved `powerSaving`, its default, for everyone; it reads as `automatic`.
 - **If the window fails on its adapter while starting up** (an error from wgpu, or a panic inside wgpu or egui-wgpu during the first frames), the app starts again without that adapter and tries the next one, telling which in the status bar; the run that failed keeps its log as `vectorcraft.1.log`. On Unix the new app replaces the process (an AppImage stays mounted); on Windows it starts beside it. Adapters are told apart by backend and PCI ids, or by name where the backend reports no ids (Metal lists every GPU of a dual-GPU Mac as `0000:0000`, #651). The adapters left out travel in `VECTORCRAFT_GPU_SKIP` (`backend:vendor:device`, such as `Vulkan:1002:164e`), one more on each restart, so the restarts end. When no adapter is left, the app logs why and exits with an error instead of panicking.
+- **If no graphics adapter can show the window at all** on Linux or a BSD, the app starts once more on Mesa's software renderer (llvmpipe, through `LIBGL_ALWAYS_SOFTWARE=1`), which draws on the CPU and is slower, and says so in the status bar. That covers every adapter left out by the restarts above, and a GPU whose driver offers none of the backends wgpu draws with: Vulkan, OpenGL 3.3 or OpenGL ES 3.0. Intel's Ironlake graphics (PCI id `8086:0046`, in a ThinkPad T510) has OpenGL 2.1 alone, so wgpu started no backend and the window failed with `Failed to create surface for any enabled backend: {}` (#2654). The software start carries `VECTORCRAFT_GPU_SOFTWARE`, so it happens once; when it fails too, or when `WGPU_BACKEND`, `WGPU_ADAPTER_NAME` or `LIBGL_ALWAYS_SOFTWARE` is set, the app exits with an error that names the backends the driver needs. On a laptop with a second GPU, choosing that GPU in the firmware settings may give a driver with one of these backends.
+- **If Metal lists no graphics adapter that can show the window** on macOS, the app starts once more with eframe's OpenGL renderer, which draws through the system's OpenGL, and says so in the status bar. Metal is wgpu's only backend on macOS, so a GPU without Metal support (an AMD Radeon HD 6770M under a patched macOS 15, #11042) or a virtual machine without Metal lists `0 adapters`. That start also carries `VECTORCRAFT_GPU_SOFTWARE`, so it happens once; when it fails too, or when `WGPU_BACKEND` or `WGPU_ADAPTER_NAME` is set, the app exits with an error saying the window needs Metal or OpenGL.
 - **If the window's first frame never reaches the screen** within 20 seconds of the app being created (the files named at the start opened), the adapter counts as hanging and the app starts again without it in the same way (#964: High Performance on a hybrid laptop left the app running in the background with no window and nothing in the log). A window minimized at the start isn't counted. When the processor that hung was chosen in Preferences, the status bar points to Automatic.
+- **If the app crashes while the window starts**, as when Intel's Direct3D 12 driver (`igd12umd64.dll`) ended 0.9.0 before its window appeared on an Intel UHD Graphics 605 (#2243), no code in the process runs to start it again, so the next start leaves the adapter out. Each start writes `graphics-start.json` in the log folder before the graphics start and adds the adapter once one is picked; when the first frame reaches the screen or the app ends without crashing, the start is cleared from the file. A start that finds an earlier start still recorded there logs the adapter, leaves it out and shows a note in the status bar. When the crash came while the adapters were being listed (wgpu's Direct3D 12 backend creates a device on each GPU to list it), the next start lists OpenGL's adapters alone; on macOS, where wgpu has no OpenGL adapters, it lists them all. Later starts keep leaving them out until the app version or Preferences › Performance › Graphics Processor changes, a start shows its first frame on the adapter that crashed, or no adapter is left that can show the window. `WGPU_BACKEND` and `WGPU_ADAPTER_NAME` choose regardless of the file: a start with `WGPU_BACKEND=dx12` tries Direct3D 12 again, and when its first frame appears, the crash is cleared. A process ended from outside during the start (Task Manager, `kill`) counts as a crash. Runs without preferences (`VECTORCRAFT_NO_PREFS`) record nothing, and a start made while another copy of the app is starting neither reads nor writes the file.
 - **To recover from a Graphics Processor choice that doesn't work** without editing files: start once with `WGPU_POWER_PREF=low` (or `WGPU_ADAPTER_NAME=…`), which overrides the preference for that start while settings still save, and set Graphics Processor back to Automatic. `VECTORCRAFT_NO_PREFS=1` also starts without it, but saves nothing.
+- **Power Saving on Windows.** Power Saving prefers an integrated GPU for rendering. With Direct3D 12, adapter discovery can still load a discrete GPU's driver before VectorCraft chooses the renderer. Help › About shows which adapter draws the window. To check whether the discrete GPU stays awake, check its power state after startup. [Direct3D 12 adapter discovery](https://github.com/gfx-rs/wgpu/issues/9932)
 - **Environment variables** for when the choice still goes wrong, all read at startup and stronger than the preference:
   - `WGPU_POWER_PREF`: `low`, `high` or `none` (the system's order).
   - `WGPU_ADAPTER_NAME`: part of an adapter's name, any case (`WGPU_ADAPTER_NAME=nvidia`, `=radv`, `=intel`); the names are in the log.
@@ -66,50 +106,65 @@ The canvas is rasterized on the CPU (`vectorcraft-render`, vello_cpu); the GPU (
   - `WGPU_VALIDATION_INDIRECT_CALL=1`: turns wgpu's check of indirect draw arguments back on. VectorCraft draws nothing indirectly and turns it off, since the compute shader it needs fails to compile on some drivers (#651).
   - On Linux with Mesa, `MESA_VK_DEVICE_SELECT=10de:2f04!` (vendor:device as `vulkaninfo --summary` or `lspci -nn` show it) leaves only that GPU to Vulkan, and `DRI_PRIME=1` picks the other GPU.
 - Help › About and the control channel's `ui.inspect` (`graphicsAdapter`) show the adapter in use, and the app logs it at startup.
+- **How frames reach the display.** By default the window presents with `autovsync` and lets the display queue one frame. With `autovsync`, wgpu uses relaxed vsync (FifoRelaxed, which tears a frame that arrives late) where the driver offers it, else vsync (Fifo). For a launch, `--present-mode` (or `VECTORCRAFT_PRESENT_MODE`) sets the present mode to `fifo` (vsync), `autovsync` or `novsync` (wgpu uses Immediate, else Mailbox, else Fifo, whichever the driver offers), and `--frame-latency` (or `VECTORCRAFT_FRAME_LATENCY`) sets the frames the display may queue, `1` to `3`. A flag overrides its variable, and a value that is not one of these stops the app with a message. On Windows and Linux, a launch with either one set opens its files in a new window, as with `--new-instance`, instead of handing them to a running VectorCraft. At startup the log records what the app asks the window surface for, for example `requested window surface: autovsync, frame latency 2 (override)`. The driver chooses the mode that `autovsync` and `novsync` resolve to and may clamp the latency, and on macOS egui uses at least 2 frames while the window is being resized. When a Mac draws with the OpenGL renderer because Metal lists no adapter that can show the window, `novsync` turns vsync off, `fifo` and `autovsync` keep it on, and the frame latency does not apply. The code is `apps/vectorcraft/src/presentation.rs`.
+- **Preferences › Performance › Low-Latency Drawing** (`lowLatencyDrawing`, off by default) presents with `novsync` and is read when the app starts, so a change applies after a restart. The present mode comes from `--present-mode` first, then `VECTORCRAFT_PRESENT_MODE`, then this preference, then the default (`autovsync`); `--frame-latency` and `VECTORCRAFT_FRAME_LATENCY` still set the latency with it on. The log names where the mode came from: `requested window surface: novsync (preference), frame latency 1`. Whenever the window presents without vsync (`novsync`, from the preference or an override), frames start at most 240 times a second (about 4.17 ms apart); with vsync the display paces them and no cap applies.
 
 ## Logs
 
-The desktop app writes its `log` records to standard error and to `logs/vectorcraft.log` next to the preferences (Linux `$XDG_CONFIG_HOME/vectorcraft/logs/`, by default `~/.config/vectorcraft/logs/`; macOS `~/Library/Application Support/VectorCraft/logs/`; Windows `%APPDATA%\VectorCraft\logs\`). A start launched from a desktop menu or the Dock has no terminal, so this file is what to attach to a bug report: the graphics adapter in use, a lost graphics device, panics the engine's guard recovered from and clipboard formats that couldn't be made land there. Each launch moves the previous log to `vectorcraft.1.log` (and that one to `vectorcraft.2.log`), so the log of a run that crashed survives the next start. The file stops growing at 16 MiB. `--version` writes no file, and runs with `VECTORCRAFT_NO_PREFS` log to standard error only.
+The desktop app writes its `log` records to standard error and to `logs/vectorcraft.log` next to the preferences (Linux `$XDG_CONFIG_HOME/vectorcraft/logs/`, by default `~/.config/vectorcraft/logs/`; macOS `~/Library/Application Support/VectorCraft/logs/`; Windows `%APPDATA%\VectorCraft\logs\`). A start launched from a desktop menu or the Dock has no terminal, so this file is what to attach to a bug report: the graphics adapter in use, a lost graphics device, panics the engine's guard recovered from and clipboard formats that couldn't be made land there. Every panic, on any thread, is logged as `VectorCraft internal error: <message> (at <file>:<line>, thread <name>)`, and its backtrace is appended to `crash-<days since 1970>.log` in the same folder. A panic with the message, place and thread of the last one logged is logged again only when a minute has passed or a new day's crash log starts. Each launch moves the previous log to `vectorcraft.1.log` (and that one to `vectorcraft.2.log`), so the log of a run that crashed survives the next start. A launch that starts while another VectorCraft still writes `vectorcraft.log` leaves that file alone and writes `vectorcraft-<pid>.log` instead. The file stops growing at 16 MiB. `--version` writes no file, and runs with `VECTORCRAFT_NO_PREFS` log to standard error only.
 
 By default VectorCraft's own crates log at `info` and everything else at `warn`. `RUST_LOG` replaces that with env_logger-style directives, for example `RUST_LOG=debug`, `RUST_LOG=warn,vectorcraft_render=trace` or `RUST_LOG=info,wgpu_core=warn`; a directive ending in `*` covers every target starting with it (`vectorcraft*=debug`). The logger is `apps/vectorcraft/src/logging.rs`. `vectorcraft-cli mcp` has its own logger, which sends records to the MCP client (`docs/mcp.md`).
+
+When the interface thread stays in one part of a frame for 3 s (VectorCraft's own value), a watching thread writes a hang report to the log and to `logs/hang-report-<process id>.txt`, which the process keeps locked. The report gives the part of the frame (the input hook, the app's logic, the interface, or the renderer after a frame in which any window had input), a system clipboard read or write in progress, a file dialog that macOS is still opening, the last 8 different command ids (a command run again moves to the end of the list), the times of the last 16 frames, the platform, the window system (Wayland, X11, AppKit, Win32, other or unknown), `XDG_CURRENT_DESKTOP`, `XDG_SESSION_TYPE`, whether the app runs in a Flatpak, the graphics adapter, the present mode and frame latency the app asks the window surface for, the session's running time and how many documents are open. It holds no document contents, file paths or command parameters, and no native stack. The time after a frame that minimizes or hides the main window, or starts moving or resizing it, is not timed, and neither is an in-line file dialog (Windows and Linux) or an open menu of the macOS menu bar. On macOS the time the system takes to open a file dialog is timed, and the time the dialog then stays open is not. When the interface answers again, the log records after how long and the file is removed. A file that no process holds locked at a later launch was left by a session that was closed while it did not answer (a locked one belongs to another instance and is left alone): that launch writes the report to the log, moves the file to `logs/hang-report.1.txt` (older abandoned reports beyond the newest 16 are removed) and, unless another start-up message is showing, says so in the status bar. Help › Copy Troubleshooting Info (`help.copyTroubleshootingInfo`) copies the platform facts, the recent commands and frame times, and the hang reports of this session and the last one, for a bug report. The watch is `apps/vectorcraft/src/hang_watch.rs`; the marks it reads are `crates/ui-egui/src/hang_beacon.rs`.
 
 ## Environment variables (desktop app)
 
 | Variable | Effect |
 |---|---|
-| `VECTORCRAFT_CONTROL_PORT` | Same as `--control <port>` |
+| `VECTORCRAFT_CONTROL_PORT` | Same as `--control <port>`, which overrides it; a value that isn't a port from 1 to 65535 stops the app |
 | `VECTORCRAFT_IN_WINDOW_MENUS` | Any value but empty or `0`: same as `--in-window-menus` (see [macOS: the menu bar](#macos-the-menu-bar)) |
-| `VECTORCRAFT_NO_PREFS` | No preferences read or written, no default Data Recovery folder and no log file (agents' test runs) |
+| `VECTORCRAFT_PRESENT_MODE` | Same as `--present-mode`, which overrides it: `fifo`, `autovsync` or `novsync`; any other value stops the app (see [Desktop graphics processor](#desktop-graphics-processor)) |
+| `VECTORCRAFT_FRAME_LATENCY` | Same as `--frame-latency`, which overrides it: `1` to `3` frames; any other value stops the app (see [Desktop graphics processor](#desktop-graphics-processor)) |
+| `VECTORCRAFT_NO_PREFS` | No preferences read or written, no default Data Recovery folder and no log file, and no saved PDF presets or loaded ICC profiles kept (agents' test runs; also for `vectorcraft-cli`) |
+| `VECTORCRAFT_CONFIG_DIR` | The folder for the preferences and the folders next to them (`PDF Presets`, `Color Profiles`, …), for the app and `vectorcraft-cli` (see `docs/control-protocol.md`) |
 | `WGPU_POWER_PREF` | Graphics adapter: `low`, `high` or `none` (see [Desktop graphics processor](#desktop-graphics-processor)) |
 | `WGPU_ADAPTER_NAME` | Graphics adapter by (part of) its name, any case (see [Desktop graphics processor](#desktop-graphics-processor)) |
 | `WGPU_BACKEND` | Graphics backends: `vulkan`, `dx12`, `metal`, `gl` |
 | `VECTORCRAFT_GPU_SKIP` | Set by the app when it starts again without a graphics adapter that failed (see [Desktop graphics processor](#desktop-graphics-processor)) |
+| `VECTORCRAFT_GPU_SOFTWARE` | Set by the app, with `LIBGL_ALWAYS_SOFTWARE=1`, when it starts again on Mesa's software renderer because no graphics adapter could show the window (Linux and the BSDs), or alone when it starts again with the OpenGL renderer because Metal listed none (macOS; see [Desktop graphics processor](#desktop-graphics-processor)) |
 | `RUST_LOG` | Log levels for standard error and the log file (see [Logs](#logs)) |
 
 ## macOS: the menu bar
 
-On macOS the menus live in the system menu bar, not in the window's app bar (which keeps the brand mark, Home, the search icon and the workspace switcher next to the traffic lights, centred on the bar by `apps/vectorcraft/src/mac_window.rs`). `--in-window-menus` or `VECTORCRAFT_IN_WINDOW_MENUS=1` keeps them in the window, as on Windows, Linux and the web; so does a menu bar AppKit refuses to build (logged). `ui.inspect` says which with `nativeMenuBar`.
+On macOS the menus live in the system menu bar, not in the window's app bar (which keeps the brand mark, Home, the search field and the workspace switcher next to the traffic lights, centred on the bar by `apps/vectorcraft/src/mac_window.rs`). `--in-window-menus` or `VECTORCRAFT_IN_WINDOW_MENUS=1` keeps them in the window, as on Windows, Linux and the web; so does a menu bar AppKit refuses to build (logged). `ui.inspect` says which with `nativeMenuBar`.
 
 - **One menu model.** `crates/ui-egui/src/native_menu.rs` (platform-free, tested on every platform) builds the menu bar from the in-window menus (`menus::menu_tree`, each item through `menus::entry`, which the in-window menus draw too) and lays it out the Mac way: the VectorCraft menu holds About, Settings ▸ (one item per Preferences page, General… ⌘K), Language ▸, Appearance ▸ (UI brightness), Services, Hide VectorCraft ⌃⌘H (⌘H stays View › Hide Edges), Hide Others ⌥⌘H, Show All and Quit ⌘Q (the app's own `app.quit`, so unsaved documents are asked about); those leave Edit and Help. The in-window bar itself never shows the VectorCraft menu (it starts at File, as in Illustrator, on every platform): Language and Appearance have no in-window menu and are synthesized in `mac_layout`, and Quit is File › Exit in the window, relabelled to Quit in the App menu. Window starts with Minimize ⌃⌘M and Zoom and ends with Bring All to Front, and Help is the system's Help menu (its search field). A system key a command (or a user's shortcut) already has stays the command's, and the log says so.
-- **The native side** is `apps/vectorcraft/src/mac_menu.rs`: muda (`=0.21.1`, default features off, macOS only, no `unsafe`) builds the `NSMenu`s. Labels, enabled and checked are updated in place when anything they show may have changed (a command ran, the document, its history or selection changed, a click or a key press); a change of structure (a recent file, the language, a shortcut) rebuilds the menus.
+- **The native side** is `apps/vectorcraft/src/mac_menu.rs`: muda (`=0.21.1`, default features off, macOS only, no `unsafe`) builds the `NSMenu`s. Labels, enabled and checked are updated in place when anything they show may have changed (a command ran, the document, its history or selection changed, a click or a key press); a change of structure (a recent file, the language, a shortcut) rebuilds the menus. While an interaction is open (for example a move, scale or shape drag, a dialog's preview or the font menu's preview), the app updates them for the document's changes only when the interaction begins and when it ends.
 - **Keys stay with egui.** AppKit runs a menu's key equivalents before the window sees the key, so the item's key goes back to egui as the key press it was (⌘X/⌘C/⌘V as egui's Cut/Copy/Paste events), through `raw_input_hook`: `shortcuts::handle` runs it once, user shortcuts apply, and a focused text field keeps ⌘A, ⌘C, ⌘V and ⌘Z. A click runs the item like an in-window click. Bare keys and ⌥/⇧ chords are never key equivalents (they type).
 - Built and clippy-checked for `aarch64-apple-darwin` and `x86_64-apple-darwin` from any host: `cargo clippy -p vectorcraft --target aarch64-apple-darwin --all-targets -- -D warnings`.
 
+## Files opened while the app runs (Windows and Linux)
+
+A file opened from the file manager (double-click, Open With, a drop on the executable) or given on the command line while VectorCraft already runs opens as a new document tab in that window, which comes to the front; the second launch exits (#4892). `apps/vectorcraft/src/single_instance.rs`: the running app listens on a loopback port and records the port and two random tokens in `instance.json` next to the preferences (owner-only on Unix). A launch with files reads it, connects, checks the app's greeting, sends the token and the absolute paths as one JSON line and waits for the acknowledgement; the app keeps only existing files (at most 256, 64 KiB per message). A stale file (no listener, a wrong greeting) is ignored and replaced; the app removes its file when its window closes. Launches with `--control` or `VECTORCRAFT_NO_PREFS` neither hand files over nor listen, so tests and agents start as many apps as before; `--new-instance` opens a launch's files in a window of its own. macOS hands Finder's files to the running app as open-document events (`open_documents.rs`).
+
 ## Linux: Wayland and X11
 
-The window runs natively on Wayland (eframe's `wayland` feature) and on X11. On machines with two GPUs it renders on the one the desktop runs on unless Preferences say otherwise; see [Desktop graphics processor](#desktop-graphics-processor) (#502). The system clipboard (`apps/vectorcraft/src/clipboard.rs`) is arboard with its `wayland-data-control` feature:
+On GNOME/Wayland, enable **Preferences › User Interface › System Title Bar** and restart to use winit's font-free Adwaita window controls (`wayland-csd-adwaita-notitle`); the app bar is the title bar by default only on a Wayland compositor that leaves the window's frame to the app, such as GNOME's, in a window not opened through XWayland (see the drop and pen items below). On X11, on a Wayland compositor that draws server-side decorations such as KDE Plasma, and in a window opened through XWayland, enable **Preferences › User Interface › VectorCraft Title Bar on Every Desktop** and restart to use the app bar as the title bar instead of the desktop's frame. `VECTORCRAFT_TITLEBAR=app`, `=system` or `=desktop` chooses the frame for one run and takes precedence over System Title Bar and VectorCraft Title Bar on Every Desktop. The variable is case-sensitive and surrounding spaces are ignored; any other value, such as `unknown`, is ignored and does not override System Title Bar.
 
-- **Clipboard:** under Wayland arboard talks to the compositor through the data-control protocol (wlroots compositors such as Sway and Hyprland, KDE Plasma), so bitmaps (`image/png`), SVG markup and text copied in any app paste (#398). Where the compositor lacks the protocol (GNOME's Mutter, [arboard#223](https://github.com/1Password/arboard/issues/223)), arboard falls back to the X11 clipboard through XWayland, which only holds what X11 apps copied. egui's own text paste into fields goes through smithay-clipboard and works either way.
-- **Clipboard owners that never answer (#510):** reading the clipboard waits on the app that owns it: arboard gives up on an X11 owner after 4 s, and a Wayland read waits for the owner to send its data. So on Linux the check that enables the Paste menu items runs on a background thread with a second clipboard handle (`crates/ui-egui/src/clipboard_probe.rs`, installed as `Services::clipboard_probe`), only while nothing is copied in the app and a document is open, and the window keeps drawing. A paste itself still reads on the UI thread, so pasting from such an owner waits for it once. Windows and macOS keep the check on the UI thread: Windows only asks which formats the clipboard holds, macOS asks the pasteboard server.
-- **Copied files:** files copied in a file manager (`text/uri-list`; `CF_HDROP` on Windows, file URLs on macOS) paste as the first one that is art (SVG, PDF, EMF/WMF or a bitmap), before the clipboard's other formats (which include the files' paths as text).
-- **Dropping files on the window does not work under Wayland:** winit 0.30, which eframe 0.36 runs on, has no Wayland drag and drop ([winit#1881](https://github.com/rust-windowing/winit/issues/1881), added in winit 0.31; [egui#1563](https://github.com/emilk/egui/issues/1563)), so no `dropped_files` arrive. Until eframe moves to winit 0.31: copy the files in the file manager and paste them, use File › Place or Open, or run the app under XWayland, where drops work (`WAYLAND_DISPLAY= vectorcraft`).
-- **Pens and pen displays under Wayland (#491):** winit 0.30 doesn't bind the Wayland tablet protocol (`zwp_tablet_v2`; tablet input arrives in winit 0.31, [winit#4318](https://github.com/rust-windowing/winit/pull/4318), [egui#7731](https://github.com/emilk/egui/pull/7731)). Since Plasma 6.3, KWin no longer turns tablet input into pointer input for such apps ([kwin!6336](https://invent.kde.org/plasma/kwin/-/merge_requests/6336)): the pen moves the compositor's cursor over the window, but the app gets no motion or presses and shows none of its own cursors. Until eframe moves to winit 0.31, either run the app under XWayland, which supports the tablet protocol and hands the pen to X11 apps as a pointer (`WAYLAND_DISPLAY= vectorcraft`, or `env -u WAYLAND_DISPLAY vectorcraft`; for a desktop launcher, put `env WAYLAND_DISPLAY=` before the command in its `Exec=` line), or turn KWin's deprecated emulation back on for the whole session by setting `KWIN_WAYLAND_EMULATE_TABLET=1` in KWin's environment (for example in a file under `~/.config/environment.d/` or in `/etc/environment`) and logging in again. The pen then works as a mouse, without pressure: winit 0.30 reads pen pressure on Windows only (Windows Ink, which reaches the Liquify tools' Use Pressure Pen). Other compositors that don't emulate a pointer for tablets behave the same way.
+The window runs natively on Wayland (eframe's `wayland` feature) and on X11. On machines with two GPUs it renders on the one the desktop runs on unless Preferences say otherwise; see [Desktop graphics processor](#desktop-graphics-processor) (#502). The system clipboard (`apps/vectorcraft/src/clipboard.rs`) is craft-libs' `SystemClipboard` (`craft::platform::clipboard`):
+
+- **Clipboard:** under Wayland the clipboard goes through the compositor's data-control protocol (wlroots compositors such as Sway and Hyprland, KDE Plasma), else through its core data-device protocol (`wl_data_device`) on the window's own connection (GNOME's Mutter, the Flatpak on a Wayland session, which has no X11), and under X11 through the CLIPBOARD selection. One Copy offers the text, the SVG (with Include SVG Code on), the PDF (with On Copy: PDF) and the PNG together, with a marker that tells VectorCraft's Copy from another app's. Paste reads the files a file manager copied (`text/uri-list`, else `x-special/gnome-copied-files`, else the Flatpak FileTransfer portal; 1,024 at most), then SVG, PDF, EPS, text and the PNG, and blank text or text that only names a picture gives way to the picture. A clipboard that can't be opened is tried again at most once a second, and logged once when it goes and once when it comes back. egui's own text paste into fields goes through smithay-clipboard and works either way.
+- **Clipboard owners that never answer (#510):** reading the clipboard waits on the app that owns it: arboard gives up on an X11 owner after 4 s for each format it tries, and a Wayland read waits for the owner to send its data. So on Linux the check that enables the Paste menu items runs on a background thread with a second clipboard handle (`crates/ui-egui/src/clipboard_probe.rs`, installed as `Services::clipboard_probe`), only while nothing is copied in the app and a document is open, and the window keeps drawing. Every arboard read on Linux and the BSDs on the UI thread (a paste's text, and a Copy or Cut checking what the clipboard held) runs on a worker thread and waits 2 s at most, a bitmap 10 s: an owner that never sends its data costs one read that wait, and later reads fail at once until it answers. A paste's SVG, PDF, PNG, bitmap and file-list reads run on the paste's background thread, so the UI thread does not wait for them. On X11, quitting waits up to 27 s for the Paste menu check's background thread to drop its handle before the app drops its own, so the app's handle is the last one and hands what it copied to the clipboard manager when one runs, and quits after that wait even when the handle has not been dropped. The app takes its windows off screen before these waits (`apps/vectorcraft/src/quit_windows.rs`). An X11 main window, an XWayland one included, is hidden. winit cannot hide a native Wayland window, so on Linux the app attaches no buffer to the main window's surface, which unmaps it while the window and its connection stay open for the Wayland clipboard. On Linux the X11 windows of floating panels and documents are unmapped through a second X11 connection. On native Wayland, floating panels and documents are normally drawn inside the main window; on the BSDs a native Wayland main window stays on screen until the waits end. Windows and macOS keep the check on the UI thread: Windows only asks which formats the clipboard holds, macOS asks the pasteboard server.
+- **Copied files:** files copied in a file manager (`text/uri-list`; `CF_HDROP` on Windows, file URLs on macOS) paste as the first one that is art (SVG, PDF, EPS, EMF/WMF or a bitmap; a `.ai` or `.ait` file from the editing data it holds, else as the PDF or PostScript it holds), before the clipboard's other formats (which include the files' paths as text).
+- **Dropping files under Wayland (#1357):** the bundled winit fork accepts drop offers containing local file URLs in `text/uri-list` and passes the resulting paths to VectorCraft. The Wayland drop handler covers that format only. If a drop fails, copy the file in the file manager and paste it, or use File › Place or Open. To try XWayland, set **Preferences › User Interface › Linux Display Server** to **X11 (XWayland)** and restart (#1151), or start with `env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET vectorcraft`. The preference (`linuxDisplayServer`, read at startup in `apps/vectorcraft/src/main.rs`) uses XWayland when `DISPLAY` is set and the required X11 libraries are installed. Otherwise VectorCraft opens on Wayland and logs why.
+- **Pens and pen displays under Wayland (#491, #2028):** winit 0.30 doesn't bind the Wayland tablet protocol (`zwp_tablet_v2`; tablet input arrives in winit 0.31, [winit#4318](https://github.com/rust-windowing/winit/pull/4318), [egui#7731](https://github.com/emilk/egui/pull/7731)). Since Plasma 6.3, KWin no longer turns tablet input into pointer input for such apps ([kwin!6336](https://invent.kde.org/plasma/kwin/-/merge_requests/6336), commit [25c65abd](https://invent.kde.org/plasma/kwin/-/commit/25c65abddd95eb87fb892a8594faccbf509ff62f)), and GNOME's Mutter does not turn it into pointer input either (that commit's message): on KWin the pen moves the compositor's cursor over the window, but the app gets no motion or presses and shows none of its own cursors. A native Wayland window reads the pen itself when `/proc/bus/input/devices` lists a pen as the app starts and the compositor offers `zwp_tablet_manager_v2`: craft-libs' tablet reader (`craft::tablet`, started by `WaylandPenStart::start` in `apps/vectorcraft/src/tablet.rs` once the runtime is installed) reads the pen's pressure, tilt, barrel rotation, airbrush wheel and eraser end, and its moves and presses, on the window's own connection. Mouse input passes through unchanged, preceded by releases of any active pen buttons at the last pen position; queued pen input waits until held mouse buttons are released and the runtime has consumed mouse events, including deferred motion, so a pen hover cannot move a mouse drag and mouse moves cannot take pen pressure readings. The reader gives the pen's moves and presses to the main window only, so floating panels, document windows and dialogs are drawn inside the main window after the first pen motion or button event over the main window. Until then, the pen cannot reach a native floating panel. The pen does not reach window decorations that the windowing library draws. The reader sets the pen's cursor from the cursor shape of each frame, so at a display scale of 1, where the runtime shows a tool's pointer as a cursor image, the pen shows a crosshair in its place. The tablet reader logs `tablet: Wayland tablet-v2 reader started`, or a `tablet:` warning with the reason it could not start. If startup fails, the compositor may still provide pointer input; the existing window policy stays unchanged. By default the app still runs under XWayland, which supports the tablet protocol and hands the pen to X11 apps as a pointer: Preferences › User Interface › Linux Display Server's Automatic (the default) and X11 (XWayland) When a Pen Is Attached (`x11WithPen`) open the window through XWayland when `/proc/bus/input/devices` lists a pen as the app starts, a device with the `BTN_TOOL_PEN` key and the `ABS_X` and `ABS_Y` axes, and log `pen found (<the pen's name>): opening the window through XWayland`, as PhotoCraft does (#4967; `VECTORCRAFT_NATIVE_WAYLAND=1` keeps the window on Wayland unless Linux Display Server is set to X11). When the window stays on Wayland on such a session, the log says why (#5622): `no pen in /proc/bus/input/devices`, `can't look for a pen` with the reason, `VECTORCRAFT_NATIVE_WAYLAND is set`, `there is no X display (DISPLAY is unset)`, or that the X11 libraries aren't all installed. The Flatpak gets no X display on a Wayland session (`--socket=fallback-x11`); `flatpak override --user --nosocket=fallback-x11 --socket=x11 ai.storyteller.vectorcraft` gives it one and keeps its Wayland socket. `--socket=x11` alone is not enough: while `fallback-x11` is set, Flatpak gives the app no X display whenever Wayland is available. `GDK_BACKEND=x11` does not move the window to XWayland: winit does not read it. Under X11 the log lists the pens the X server lists (`tablet: pens listed: …`, for example `xwayland-tablet stylus:16` under XWayland, or `the X server lists no pen`) and the first event from each pen (`tablet: events arrive from the pen …`). For a pen attached after the app started, either run the app under XWayland (Preferences › User Interface › Linux Display Server › X11 (XWayland); `env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET vectorcraft`; for a desktop launcher, put `env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET` before the command in its `Exec=` line), or turn KWin's deprecated emulation back on for the whole session by setting `KWIN_WAYLAND_EMULATE_TABLET=1` in KWin's environment (for example in a file under `~/.config/environment.d/` or in `/etc/environment`) and logging in again. The pen then works as a mouse. Under XWayland the app also reads the pen's pressure (next item); with KWin's emulation on native Wayland the pen has no pressure. Other compositors that don't emulate a pointer for tablets behave the same way.
+- **Pen pressure under X11 and XWayland (#764):** winit 0.30 hands a pen to an X11 window as a mouse, without its pressure. When the window is on X11, XWayland included, the desktop app opens a second X connection (x11rb's `RustConnection`) and reads XInput2 raw events for every device (`apps/vectorcraft/src/tablet.rs`, from PhotoCraft's `crates/tablet`). A device with an `Abs Pressure` valuator is a pen, unless its XInput type is `TOUCHPAD` or `TOUCHSCREEN`. While a pen is the pointer that moved last, its pressure, scaled from the valuator's range to 0..1, reaches the tools that use pressure: the Paintbrush's pressure-sensitive brushes and the Liquify tools' Use Pressure Pen. The reader also reads `Abs Tilt X` and `Abs Tilt Y` (from a pen that has both) in degrees, scaled to ±60° when the valuator's range does not fit in ±90, and `Abs Rotary Z` (an Art Pen's barrel rotation) as a turn with the middle of the range at 0°; the Paintbrush records them for brushes with Tilt, Bearing and Rotation variation. A pen device whose name or XInput type contains `eraser` (in any case) is the pen's eraser end: while the pointer is over the window, the canvas selects the Eraser tool when the eraser end moves, and it selects the tool used before when the tip moves again (`crates/ui-egui/src/stylus.rs`). The X server needs XInput 2.1 or later; otherwise the log has a `tablet pressure:` warning with the reason, and the pen draws at full pressure.
+- **Pen tilt and rotation on macOS (#764):** with each tablet event's pressure (#852), `apps/vectorcraft/src/mac_tablet.rs` reads its `tilt`, −1..1 on each axis, scaled to ±60° with each axis keeping AppKit's sign (x positive to the right, y positive towards the bottom and the user), and its `rotation`, negated to run clockwise. Until a pen reports a tilt or a rotation other than 0 after it comes near the tablet, that value reads as none, since a pen without one reports 0. The Paintbrush records them as it does under X11.
 
 ## Fonts: craft-fonts (optional build input)
 
 Font files are never committed to this repository. Fonts shared by the Crafting Apps live in
-[storytold/craft-fonts](https://github.com/storytold/craft-fonts); the rules are in craftrules
-[`standards/fonts.md`](https://github.com/storytold/craftrules/blob/main/standards/fonts.md). To add
+[storytold/craft-fonts](https://github.com/storytold/craft-fonts). To add
 a font, add it there. (The Latin fonts in `assets/fonts/` predate the rule and stay.)
 
 VectorCraft builds, tests and runs without craft-fonts. To embed its Japanese fonts (BIZ UDPGothic
@@ -122,22 +177,118 @@ CRAFT_FONTS_DIR="$PWD/../craft-fonts" cargo run --release -p vectorcraft
 CRAFT_FONTS_DIR="$PWD/../craft-fonts" cargo xtask ci   # also runs the Japanese-glyph tests
 ```
 
-- `crates/text/build.rs` reads the checkout's `fonts/manifest.txt` and embeds every font it lists as
+- `crates/text/build.rs` reads the checkout's `fonts/manifest.txt` and lists every font in it as
   `vectorcraft_text::CRAFT_FONTS` (empty without `CRAFT_FONTS_DIR`). Give it an absolute path:
   build scripts run in the crate's directory (a relative path is taken from the workspace root
   as a convenience, but CI and the docs always use absolute paths). Nothing is downloaded, and
   craft-fonts is never a `Cargo.toml` dependency. A bad path is a build warning, or an error with
   `CRAFT_FONTS_REQUIRED=1` (release builds).
-- Web (wasm32) builds embed only BIZ UDPGothic Regular (+4.7 MB of `.wasm`), to stay well under
+- Desktop builds compile in only the tab-title face (below) and Source Sans 3 Regular. The program
+  reads the other craft-fonts faces and the other `assets/fonts` faces from a `fonts` folder at run
+  time. `build.rs` assembles the folder in its `OUT_DIR/font-folder`, and
+  `cargo xtask font-folder <dest> <program>...` writes the same folder for a package and fails when
+  a program was built for another folder. The build computes an id from the folder's file paths and
+  sizes, the SHA-256 hashes in the craft-fonts manifest, and an FNV-1a hash of the bytes of each
+  `assets/fonts` file and of each craft-fonts file whose manifest row has no valid SHA-256 hash. It
+  compiles the id into the program. The folder holds the same id in `id.txt`, and the program logs a
+  warning when the ids differ. The program uses `VECTORCRAFT_FONTS_DIR` when it is
+  set. Otherwise it uses the first of `fonts` beside the executable, `../Resources/fonts` (macOS
+  app bundle), `../share/vectorcraft/fonts` (Linux and FreeBSD) and the build's own folder that
+  holds the listed files, so `cargo run` finds the folder without a copy. `VECTORCRAFT_PACKAGED=1`,
+  or a nonempty `VECTORCRAFT_BUILD_SHA` when `VECTORCRAFT_PACKAGED` is unset, makes a packaged build
+  and omits the build's own folder from lookup. Any other explicit `VECTORCRAFT_PACKAGED` value,
+  including `0`, keeps the build's own folder in lookup. `cargo xtask font-folder --packaged`
+  requires a packaged build. On first use, files in the installed folders are memory-mapped, and files
+  in the build's own folder or the folder selected by `VECTORCRAFT_FONTS_DIR` are read into memory.
+  A missing file, or one whose size differs from the build's, is skipped with a warning in the log,
+  and text uses the other fonts. The desktop app shows each warning once in the status bar.
+  `vectorcraft-cli` prints these warnings to stderr
+  after each command (except `mcp`). The headless MCP server returns each warning once in its next
+  tool result, and `text.fontList` returns them in `warnings`.
+- `VECTORCRAFT_EMBED_FONTS=1` at build time compiles every face into a desktop build, which then
+  has no font folder. The nightly builds use it, and so should `cargo install`, whose program
+  otherwise reads the fonts from the checkout's build folder.
+- The test archives that CI's shards run are built with `VECTORCRAFT_EMBED_FONTS=1`. The
+  `font-folder-tests` step of `cargo xtask ci` runs without `VECTORCRAFT_EMBED_FONTS`, in CI's
+  `font-tests` job. The text library tests read the build's font folder, and the CLI test checks
+  that a missing folder is reported in JSON and on stderr.
+- Web (wasm32) builds embed only BIZ UDPGothic Regular (+4.7 MB of `.wasm`) and a few characters of
+  Noto Sans CJK SC for the language names (see Localisation below), to stay well under
   static hosts' per-file limits (Cloudflare Pages: 25 MiB). Shippori Mincho, which this repo used to
   embed everywhere, was 8.7 MB, so the web build is still smaller than before.
 - Document text: the Japanese faces join the font database after the bundled fonts (Mincho first),
   so they are the fallback for Japanese after the requested font; installed system fonts come after.
-- UI: `theme::install_fonts` adds them at the end of every egui family (BIZ UDPGothic first), after
-  the UI fonts and before the installed fonts `ui_fonts.rs` discovers for other scripts.
-- Tests that need Japanese glyphs skip with a message when built without craft-fonts. The FreeBSD
+  Noto Sans Thai (when the checkout has it) is the fallback for Thai where no Thai font is
+  installed, and the web build fetches it before the app starts (`crates/text/web-fonts.txt`).
+  Noto Sans Georgian (when the checkout has it) is the same for Georgian.
+  All other supplied faces follow those existing document fallbacks in manifest order, so they
+  can also be selected by family name. This does not change which faces the web build embeds
+  or fetches, and no craft-fonts faces are registered when the optional input is absent.
+- UI: `ui_fonts()` (`crates/ui-egui/src/ui_fonts.rs`) hands them to the framework's interface font
+  stack, which puts the UI language's faces after the interface face (ahead of it for a script
+  that face lacks and that doesn't fit a Latin row, such as Georgian), then the other scripts'
+  faces, then the installed fonts it finds for other scripts on the desktop. On the web the
+  `startup` and `demand` faces of `crates/text/web-fonts.txt` are served under `fonts/ui/`
+  instead (`cargo xtask web-fonts`, the Trunk hook, publishes them there): the stack fetches the UI
+  language's at once and the others the first time text needs them.
+- Document tab titles: desktop builds also embed the Noto Sans Condensed SemiBold row of the
+  checkout's opt-in `fonts/latin-manifest.txt` (`Embed::tab_face` in `crates/text/build.rs`).
+  By default, standard-size document tab titles use this face, scaled to the x-height of the
+  semibold face. The document font list omits the condensed face. Without `CRAFT_FONTS_DIR`, on the web, or
+  with a checkout that lacks the row (a build warning), these titles use the semibold face.
+  Preferences › User Interface › Document Tabs › Regular-Width Tab Titles (`regularWidthTabTitles`, off by default)
+  draws standard-size tab titles in the semibold face instead. Builds without the condensed face hide the row.
+  `prefs.set` still stores the value without changing tab titles.
+- Tests that need Japanese or Georgian glyphs skip with a message when built without craft-fonts. The FreeBSD
   CI job and every release job (`release.yml`) check craft-fonts out at a pinned commit; release
   packages carry each embedded font's `OFL-<family>.txt`.
+
+### Leaving out the bundled fonts (embedders)
+
+The Latin fonts in `assets/fonts/` are loaded by `vectorcraft-text`'s `bundled-fonts` feature. Web
+builds compile them in (3.4 MB of the binary); desktop builds compile in Source Sans 3 Regular and
+read the others from the font folder. The feature is on by default, and `vectorcraft-engine`'s default
+`bundled-fonts` feature turns it on, so the apps and anything built on the engine with its default
+features have them. An
+embedder that brings every font itself at run time (`FontDb::add_font`, say a web app serving its
+own font catalogue) depends on the engine with `default-features = false` and doesn't ship them
+twice. Its font database starts without them: on the web and without craft-fonts it starts empty,
+and text has no glyphs until a font is added.
+
+An embedder that also hosts the egui panels depends on `vectorcraft-ui-egui` with
+`default-features = false` as well: its own `bundled-fonts` feature, on by default, turns the
+engine's on; `vectorcraft-mcp` has the same feature. The panels' interface faces come from the
+framework, with or without these features: Inter Regular and SemiBold (cut to Latin, Greek and
+Cyrillic) and egui's Hack for monospace, which craft-fonts' monospace face leads when the build
+embeds it. With `bundled-fonts`, the panels also draw characters that the cut leaves out, such as
+▲ and ▼, in the bundled Inter Regular. `vectorcraft-ui-egui`'s `interface-fonts` feature is still
+declared but changes nothing.
+
+The panels and dialogs draw in egui's proportional and monospace families and the framework's
+semibold family (`craft::ui::fonts::SEMIBOLD`), and egui panics drawing text in a family no font is
+bound to. `embed::install(ctx, spec, &vectorcraft_ui_egui::ui_fonts())` binds them; the desktop and
+web apps call it once when they create the app (the web app adds `.fetcher(BrowserFetcher)` so the
+served faces are fetched), and an embedder that draws the panels or dialogs calls it once on its
+context. It replaces the context's font definitions, so an embedder's own faces go into the stack
+(`ui_fonts().app_face(…)`) before it is installed.
+
+- The workspace declares `vectorcraft-text` and `vectorcraft-engine` without default features, so
+  each crate that wants the fonts asks for them (the apps, and `vectorcraft-testkit` for tests);
+  a crate whose tests lay type out asks for `bundled-fonts` in its dev-dependencies (or gets it
+  through `vectorcraft-testkit`).
+- `cargo xtask ci`'s `no-bundled-fonts` step also checks that `vectorcraft-ui-egui` and
+  `vectorcraft-mcp` without their default features turn them on nowhere, for any target
+  (`cargo tree -p vectorcraft-ui-egui --no-default-features --target all -e features,normal -i
+  vectorcraft-text`, and the same for `vectorcraft-mcp`), and with them do; a test of either can't
+  see that configuration, since their dev-dependencies turn the fonts on.
+- `cargo test -p vectorcraft-text --no-default-features --test without_bundled_fonts` checks the
+  configuration without them. `cargo xtask ci` runs it in its `no-bundled-fonts-tests` step, and its
+  `no-bundled-fonts` step also lints `vectorcraft-ui-egui` without its default features. A test of
+  `vectorcraft-ui-egui` (`--test install_fonts` included) can't check it, since its dev-dependency
+  `vectorcraft-testkit` turns the fonts back on. In CI the `font-tests` job runs the test and the
+  `font-folder-tests` step (`cargo xtask ci font-tests`) beside the gate. It skips both on a pull
+  request that selects no tests, or that selects only some and touches no fonts code. The gate's
+  `lint` leg runs the `no-bundled-fonts` step (`cargo xtask ci checks`).
 
 ### Arabic fonts and the web build
 
@@ -145,7 +296,8 @@ Desktop builds load craft-fonts' Arabic families into the document font database
 Arabic first, the fallback for Arabic text; the others are picked by name).
 
 The web build doesn't embed them (wasm size). Instead `crates/text/web-fonts.txt` lists the faces
-it fetches from beside the wasm, `startup` (before the app starts) or `background` (after):
+it fetches from beside the wasm, `startup` (before the app starts), `background` (after) or `demand`
+(only when the interface's text needs the face's script):
 
 - `crates/text/build.rs` turns the list into `vectorcraft_text::WEB_FONTS` (URL
   `fonts/<sha16>/<file>` and the SRI hash, from the craft-fonts manifest).
@@ -160,6 +312,11 @@ another craft-fonts face on the web, add a line to `web-fonts.txt`.
 
 ## Localisation
 
+Hindi (`hi`, हिन्दी): complete machine-assisted catalog; every `hi-*` locale resolves here, with
+0 and 1 singular and 2+ plural. Desktop text uses an installed Devanagari font or an embedded
+craft-fonts face tagged `Deva`. The web needs that font supplied separately. Native wording
+review is pending; see [Hindi terminology and checks](localization-hi.md).
+
 Strings in code stay English and are the default lookup keys. `crates/ui-egui/src/i18n` maps them to display
 text at render time from one catalog per language (`i18n/<code>.tsv`; the format is documented in the header of
 `zh-hant.tsv`). Command ids, menu paths used for logic, `ui.menu.list`, the control channel, the CLI and MCP
@@ -168,14 +325,17 @@ always use the English ids and labels, so agents and scripts never see translate
 Languages shipped: English (`en`, the source), Traditional Chinese (`zh-hant`, complete, in the vocabulary used
 in Taiwan; `zh-TW`, `zh-HK`, `zh-MO` and `zh-Hant-*` locales all resolve to it), Simplified Chinese (`zh-hans`,
 complete, in the vocabulary used in mainland China; `zh-CN`, `zh-SG`, `zh-Hans-*` and a bare `zh` resolve to it,
-so the two scripts never mix), Japanese (`ja`, complete), German (`de`, complete; `de-DE`, `de-AT`, `de-CH` and every
+so the two scripts never mix), Japanese (`ja`, complete), Korean (`ko`, complete; every `ko-*` locale resolves to it; a count takes no plural, and Hangul is drawn with an installed system font), Vietnamese (`vi`, complete; every `vi-*` locale resolves to it; a count takes no plural, so plurals have one form), Finnish (`fi`, complete; every `fi-*` locale resolves to it; one/other plurals with the partitive after numbers other than 1), German (`de`, complete; `de-DE`, `de-AT`, `de-CH` and every
 other `de-*` locale resolve to it), Spanish (`es`, complete, in neutral
 international Spanish; every `es-*` locale such as `es-ES`, `es-MX`, `es-AR` or `es-419` resolves to it), French (`fr`,
 complete; `fr-FR`, `fr-BE`, `fr-CA`, `fr-CH` and every other `fr-*` locale resolve to it), Italian (`it`,
 complete; `it-IT`, `it-CH` and every other `it-*` locale resolve to it), Russian (`ru`, complete; every `ru-*`
 locale such as `ru-RU`, `ru-BY` or `ru-KZ` resolves to it), Ukrainian (`uk`, complete; `uk-UA`,
-`uk_UA.UTF-8` and every other `uk-*` locale resolve to it; integer plurals use one/few/many), Czech (`cs`, every menu label) and Brazilian Portuguese
-(`pt-br`, every menu label and every `tl!` literal). Untranslated text falls back to English until its rows are added.
+`uk_UA.UTF-8` and every other `uk-*` locale resolves to it; integer plurals use one/few/many), Hungarian (`hu`, complete;
+`hu-HU` and every other `hu-*` locale resolves to it; a count takes the singular, so plurals have one form), Polish (`pl`, complete; `pl-PL` and every other `pl-*`
+locale resolve to it; plurals use one/few/many, with 21, 31 … taking many), Swedish (`sv`, complete; `sv-SE`, `sv-FI` and every
+other `sv-*` locale resolve to it), Georgian (`ka`, complete; `ka-GE` and `ka_GE.UTF-8` resolve to it; one count-neutral plural form), Catalan (`ca`, complete; `ca-ES`, `ca-AD`, `ca-FR`, `ca-IT` and every other `ca-*` locale resolve to it; one/other plurals), Czech (`cs`, every menu label) and Brazilian Portuguese
+(`pt-br`, complete; `pt-BR`, `pt_BR.UTF-8` and other tags that resolve to `pt-br` through `candidates`). Untranslated text falls back to English until its rows are added.
 
 - `tl!("…")` translates a literal into the language the UI is drawn in; `i18n::t(s)` is the same for a
   `&str`. `tr(lang, s)` takes the language; `tr_ctx` when one English word needs different translations;
@@ -194,30 +354,295 @@ locale such as `ru-RU`, `ru-BY` or `ru-KZ` resolves to it), Ukrainian (`uk`, com
   rule). The Language menu, the dropdown, locale matching and the catalog tests (well-formed, no duplicates,
   placeholders and ellipses agree, command ids exist, every row of a partial catalog is a string the UI
   shows, the UI fonts have every glyph, no Simplified characters in `zh-hant`) pick it up. Set `complete_menus`
-  once every menu string and `tl!` literal is translated; `i18n::tests` then enforce it
-  (`VECTORCRAFT_I18N_DUMP=strings.txt cargo test -p vectorcraft-ui-egui dump_source_strings` lists them).
+  once the menus and `tl!` literals are translated; the untranslated report then lists what the catalog lacks
+  (`VECTORCRAFT_I18N_DUMP=strings.txt cargo test -p vectorcraft-ui-egui dump_source_strings -- --ignored` lists every
+  English string).
+- A missing translation shows the English text until a translator adds the row, and fails no build. A few tests
+  do fail on a missing row: every catalog with `complete_menus` needs the `UI_STRINGS` rows
+  (`strings_the_ui_shows_are_in_every_complete_catalog`) and the save panel's file types
+  (`save_panel_file_types_are_in_complete_catalogs`), and every language in `COMPLETE_MESSAGES` needs the
+  cutting-banner and recovery messages (`banner_and_recovery_messages_are_translated_in_every_complete_catalog`)
+  and the script warning question (`script_warning_off_question_is_translated`). `cargo xtask i18n-report` prints, per language, the strings its catalog lacks (menu strings,
+  `tl!` and `tl_later!` literals, undo step names, menu labels, render-site labels, status and error messages, PostScript
+  error meanings, default swatch names, run-time choice names), and `cargo xtask ci` prints the same list in its `i18n-report` step.
+  The report is the test `i18n::tests::untranslated_report`, run with `--nocapture`; it fails only when a
+  scan finds too few strings to be working. Tests don't check one language's exact wording: a test that needs a
+  translation compares with the catalog lookup (`tr(lang, "English")`).
 - Translations are clean-room: written from the meaning of the English text in ordinary vocabulary, never
   from another product's localisation resources. Product and technology names stay in Latin letters.
 - Status-bar messages and errors stay English where they are made (`app.ui.status`, `EngineError`: the
   control channel, MCP and tests read them) and are translated only where the status bar draws them
   (`i18n::msg`). `@msg` catalog rows hold a whole message or a template such as
   `Couldn't open {name}: {e}`; `{_1}`, `{_2}` … stand for the format string's `{}`, and the values in the
-  placeholders are translated in turn (the reason after `: {e}` is often a message too). Spanish, French, Italian, Japanese, Russian and Ukrainian cover every
-  message literal the test scan finds (`complete_languages_translate_every_message`, languages listed in
-  `COMPLETE_MESSAGES`): a new `Err("…")`, `Other(…)`, `#[error(…)]` or `status(…)` message needs an `es.tsv`,
-  a `fr.tsv`, an `it.tsv`, a `ja.tsv`, a `ru.tsv` and a `uk.tsv` row (`VECTORCRAFT_I18N_DUMP_MESSAGES=messages.txt cargo test -p vectorcraft-ui-egui
-  complete_languages_translate_every_message` lists them all). Other languages show messages in English
-  until they add `@msg` rows.
+  placeholders are translated in turn (the reason after `: {e}` is often a message too). The names of
+  the features a paste dropped are UI labels written `tl_later!("…")`, which keeps them in English in the status
+  message and its notes; the paste message and the notes' hover list show them by their plain rows,
+  or by an exact `@msg` row when the catalog has one (`i18n::note`). A feature the app does not know is the
+  message `Unknown feature: {name}`, whose name is not translated. A template needs text
+  between any two placeholders, since the catalog cannot tell where `{a}{b}` splits: make the message with the
+  side-by-side values joined into one (`unknown parameter `{key}``, where `key` is `marks.ofset`). The catalog
+  leaves out a row whose template has two placeholders in a row or no text; `i18n::tests` fails on such a row
+  and on such a message, and the untranslated report counts it as missing. A value that starts with
+  `{` is translated only when it has an exact row, so a JSON object stays as it is; a value that starts with `[` is
+  also matched against a template that starts with `[` and an index of digits, such as an effect's refusal
+  ``[{j}] `{_1}`: {why}``, so its reason is translated while a JSON array stays as it is. A literal brace in a
+  row is written `{{` or `}}`, in the English and in the translation: a message made with `format!` keeps the
+  doubled braces of its format string, and a plain string literal has each of its braces doubled, so the row for
+  `"expected {\"objects\": [...]}"` is `expected {{"objects": [...]}}`. Czech, German, Greek, Spanish, French, Georgian, Hindi, Hungarian, Italian, Japanese, Korean, Polish, Brazilian Portuguese, Russian, Simplified Chinese, Traditional Chinese, Swedish, Ukrainian, Vietnamese, Finnish, Turkish, Catalan, Dutch, Danish, Indonesian, Bulgarian and Gujarati
+  translate status and error messages (`COMPLETE_MESSAGES` in `i18n::tests`); the untranslated report lists the
+  message literals the scan finds, and the phrases a parameter schema's error builds at run time
+  (`SCHEMA_PHRASES`), that one of them has no row for. The scan covers the crates in `MESSAGE_CRATES`, the
+  effects and the crates whose errors the engine passes on included. It reads `Err("…")`, `Other(…)`,
+  `#[error(…)]` and `status(…)` messages, the tools' `Action::Status(…)` messages, messages given to an error enum's variant (`PsError::Limit(…)`, the reason
+  in `EngineError::Disabled(id, …)`), to the engine's `bad(cmd, …)`, `err(…)` or `error(…)`, and to the PDF writer's
+  `bad(…)` or `failed(…)`, and the messages a `.map_err(|e| …)` closure returns (from each `if` branch,
+  `match` arm and statement of a block) or the handler a `.map_err(name)` names returns (a closure bound with `let name = |e| …;` or a
+  function `fn name(…)`), and skips calls inside comments
+  (`VECTORCRAFT_I18N_DUMP_MESSAGES=messages.txt cargo test -p vectorcraft-ui-egui dump_source_strings -- --ignored` lists them
+  all). A missing row shows the English message. Other languages show messages in English until they add `@msg`
+  rows.
 - Not translated on purpose: names that are user data (layers, swatches, fonts, documents), the tab
   title's colour mode, command ids and parameter names inside messages. Not done yet: locale-aware number
-  and date formats, right-to-left layout. Chinese and Japanese UI text
-  is drawn with craft-fonts' BIZ UDPGothic when the build embeds it (see Fonts above), else with an installed
+  and date formats, right-to-left layout. Japanese UI text is drawn with craft-fonts' BIZ UDPGothic and
+  Chinese UI text with its Noto Sans CJK SC when the build has them (see Fonts above), else with an installed
   system font; the glyph test checks Latin and Cyrillic catalogs always and the CJK ones only with craft-fonts.
-  A Traditional Chinese UI font is still to be added to craft-fonts for the web build.
+  The web build compiles in BIZ UDPGothic Regular and fetches Noto Sans CJK SC (16.4 MB) for either Chinese
+  interface, or when interface text such as a layer name has a Han character that BIZ UDPGothic lacks.
+  Traditional Chinese then shows the mainland forms of its characters. The web does not offer Chinese without that face.
+  The language names in Preferences › User Interface and the Language menu do not fetch it, nor the 2 MB Korean face:
+  `crates/text/build.rs` cuts the characters of 简体中文 and 한국어 that BIZ UDPGothic lacks from Noto Sans CJK SC into a
+  face of a few kilobytes (`crates/text/build/language_names.rs`), and the web build compiles that face in. A language
+  whose name needs another large face takes its characters into `CHARS` there.
+
+## Cursors
+
+`crates/tools/src/cursors.toml` lists every `Cursor` value: when it shows, in plain behaviour terms, and where its hotspot is, so whoever draws the cursors knows what each one is for without reading the tools (see Adding a cursor below). `cargo xtask cursors` (part of `cargo xtask ci`) warns about a `Cursor` value with no entry, an entry with no `Cursor` value, a repeated id or a missing field; it never fails the build. `cursors::tool_cursor` maps every value to its drawing, and a value without one does not compile.
+
+### Adding a cursor
+
+The app decides which cursors exist; whoever draws them works from the list. For a new tool state with a cursor of its own: add the `Cursor` variant (`crates/tools/src/cursor.rs`, with a doc comment), return it from the tool's `cursor()` with a tool test, map it in `cursors::tool_cursor` (`crates/ui-egui/src/cursors.rs`), using an SVG in `assets/cursors/` (with its `ASSETS.md` row and `CURSOR_ICONS` entry) whose point is the hotspot, or `marked(Crosshair, ...)` with the tool's icon or a simpler mark for a tool that aims at an exact spot, and add its `[[cursor]]` entry to `crates/tools/src/cursors.toml` (when it shows, in plain behaviour terms, and its hotspot). A missing entry only warns (`cargo xtask cursors`): the cursor still works.
 
 ## Vendor names gate
 
-`cargo xtask brands` (part of `cargo xtask ci`) fails when user-visible text names another vendor's products or company: string literals in Rust sources (command labels and params docs, menus, panels, MCP tool definitions), `Cargo.toml` descriptions and packaging files. Comments and test code are not checked. Say "the reference app" or name the feature itself. A line that must keep an old name, such as an alias that files or preferences from earlier versions still use, carries a `brand-ok` comment.
+`cargo xtask brands` (part of `cargo xtask ci`) fails when user-visible text names another vendor's products or company: string literals in Rust sources (command labels and params docs, menus, panels, MCP tool definitions), `Cargo.toml` descriptions and packaging files. Comments, test files and `#[cfg(test)]` modules are not checked. Say "the reference app" or name the feature itself. A line that must keep an old name, such as an alias that files or preferences from earlier versions still use, or a name another project defines, such as a shared MIME type, carries a `brand-ok` comment. In the Linux desktop entry, whose comments take whole lines, the comment goes on the `#` line just above it; `MARK_ABOVE` in `xtask/src/brands.rs` lists the files that accept a mark there.
+
+## Test lint
+
+`cargo xtask test-lint` (part of `cargo xtask ci`) checks tests that a wrong result can pass, in the lines and tests changed since a base. It fails on a hit of any of its rules: an `assert_eq!` or `assert_ne!` of an expression with itself, such as `assert_eq!(x, x)` (`self-compare`), `#[ignore]` without a reason (`ignore-without-reason`), `thread::sleep` in test code (`sleep`), an assertion in test code that compares a clock reading such as `start.elapsed()` or `Instant::now()`, or that passes when a `recv_timeout`, `wait_timeout` or `timeout` wait runs out (`wall-clock`), test code that reads Rust source outside the audits listed in `SOURCE_AUDITS` (`reads-source`), a test that a `cfg` on it or on a `mod` above it excludes from every CI target that builds the crate (`never-run`), a test whose only checks are that a value exists or a collection is not empty (`is_ok`, `is_some`, `!is_empty`, `len() > 0`: `only-weak`), `assert!(….all(…))` on a collection the test does not show to be non-empty (`all-unguarded`), a process test that checks only the exit status (`exit-status-only`), a test with no assertion and no asserting helper (`no-assertion`), a silent early `return` on a value from the code under test (`early-return`), an environment variable that no CI leg sets (`env-gate-unset`), a save test that sets `held_from_thread` and rewrites the file without giving it a later modification time (`stamp-race`: on Windows the rewrite can keep the file's stamp and prevent the comparison from starting), the hits of `clock-step`, `shared-folder`, `shared-color`, `shared-state` and `cache-key` ([Tests that fail on one system only](#tests-that-fail-on-one-system-only)), the hits of `document-date`, `export-date` and `link-time` ([Documents compared whole](#documents-compared-whole)), the hits of `deep-stack` and `path-word` ([Tests that depend on the runner](#tests-that-depend-on-the-runner)), the hits of `font-scan` and `render-origin` ([Counts and pixels that vary](#counts-and-pixels-that-vary)), the hits of `value-skip`, `fitted-bounds` and `session-fonts` ([Values that depend on fonts or the processor](#values-that-depend-on-fonts-or-the-processor)), the hits of `default-swatch` ([Swatches a test adds](#swatches-a-test-adds)), the hits of `set-compare` ([Lists compared as sets](#lists-compared-as-sets)), `silent-font-skip` ([Tests that need a font](#tests-that-need-a-font)) and `dialog-before-panel` ([Dialogs in the panel fixture](#dialogs-in-the-panel-fixture)), and the hits of `census`, `mirror`, `constant-echo`, `fixture-only`, `exact-pixel`, `path-text`, `path-format` and `verbatim-path` ([Paths in tests](#paths-in-tests)). `never-run` reports a test only when it can evaluate the `cfg` on every such target; a predicate it does not evaluate, such as a `feature`, counts as unknown, so `#[cfg(all(feature = "gpu", not(feature = "gpu")))]` is not reported. A `never-run` test that still builds on macOS or Windows, such as a test of a macOS-only module, is listed without failing; run it locally on that platform. The base is `--base <rev>` or `TEST_LINT_BASE`; in CI it is the first parent of the checked-out commit, and elsewhere the merge base with `upstream/main` or `origin/main`. Hits on unchanged lines are counted but do not fail it, except a `never-run` test in an unchanged file whose last CI route the change takes away: a changed `mod` declaration or `cfg` in a file that loads it, or a removed `mod` or `#[path]` declaration that was the last one loading it, and a `stamp-race` rewrite on an unchanged line when the change touches the `held_from_thread` assignment, a call that leads to the rewrite, the places that run the closures around such a call (including async polling sites and the closures around those sites), or any line of the function that rewrites the file, such as a deleted `set_modified` call.
+
+`stamp-race` follows the rewritten file through ordered renames. It tracks both locations when a rename can be skipped or its error can be ignored. A check of an unchanged rename result establishes success only for operations that must follow the check. This includes a caller checking the result a closure returns directly. Standard assertions count when their checked operands require the rename to succeed. A checked rename can establish a move through a complete `if`/`else` or a `match` with a wildcard arm when each branch checks that the file moved. Rewrites in match arms also count when the arm expression has no braces. It preserves separate invocations and their operation order across repeated and nested closure calls within a bounded analysis. If invocation expansion, future-transfer tracking or returned-handle tracking exceeds its limit, it reports incomplete analysis instead of accepting timestamp coverage. A setter on the old destination, including through a handle opened before replacement, does not cover the replacement. A handle opened before a path is vacated does not cover a new file written there; in-place rewrites preserve existing handles. Definite handle reassignments use the new opening only when both the assignment and its invocation chain reach the setter; uncertain reassignments cannot establish coverage. Assignments in unused closures or unpolled async blocks do not change handle provenance. A provably empty or access-time-only `FileTimes` argument and a setter on a `FileTimes` builder do not count. A local timestamp value is provably empty only while its initializer and the aliases leading to it have not been reassigned at a reachable execution site before the use. A setter whose file cannot be identified covers rewrites in the same function on build paths that include the setter. It compares path arguments through the tail expressions of plain blocks, without grouping parentheses or a leading `&` and without trailing calls to `as_path`, `as_ref`, `to_path_buf`, `clone` or `to_owned`. It resolves simple local path aliases using the bindings in scope at each use. Separate evaluations of an unknown path call have distinct identities; a local initialized once retains its identity. An empty block tail has an unknown identity and cannot establish timestamp coverage. An unresolved closure parameter has its own identity for each tracked invocation, including calls made through a wrapper. Captures use the identity of the outer binding. A reassigned path has an unknown identity at that use and cannot establish timestamp coverage from its initializer. It leaves out writes, time setters and helper calls in closures given to other code; in a closure the test calls itself, or passes to a recognized execution API, they count. Recognized APIs are qualified standard thread functions or standard thread functions imported into the call site's scope, `spawn` on a scope parameter, `for_each` and `try_for_each` directly after `iter()`, `iter_mut()` or `into_iter()`, and `unwrap_or_else` on an explicit `None` or `Err` constructor, including when the result is assigned or returned. Provably empty array receivers do not run iterator callbacks. Unknown receivers are excluded because a method with the same name may only store the callback. An immediate or bound async closure call counts when its future is awaited or passed to `block_on`, including through simple local future bindings, definite assignments and aliases. Converging future transfers share a search and retain change evidence from each arm. Passing an async closure to a synchronous callback runner does not poll its future. Operations and calls inside async blocks use the same polling rules. Polling sites inside unused closures do not activate those operations or helper calls. Bound callbacks accept a trailing comma and retain both the callee and callback argument as changed-line gates. Statically false guards and short-circuited operands such as the right side of `false && expr` exclude operations, invocations and polls. Short-circuit operators govern their operands within a condition or match guard. The match arm arrow separates the guard from the arm expression. A statically false guard excludes the arm expression while the guard itself can still run. Synchronous closure bodies run after their arguments are evaluated, and rewrites and timestamp setters take effect after their arguments. Enclosing guards, controlling short-circuit operands and conditional attributes on the call or the selected helper count as change evidence for helper invocations. Timestamp coverage excludes mutually exclusive branches of the same invocation, except when a shared loop can execute both across iterations. Assignments to handles, paths, and timestamp values take effect after their right-hand sides finish, including block tails without semicolons. The rule checks handle assignment guards at the original write site. Handle initializers follow the returned value through block tails, unchanged local aliases and standard `File::try_clone` chains. The rule evaluates `cfg(test)` as true and gives equivalent predicates such as `unix` and `target_family = "unix"` the same value. It excludes conflicting values for single-valued target properties and applies known relationships between target operating systems and families, such as Linux requiring `unix`. Feature flags can vary independently. For each comparison claim, it checks conditional code along potential call paths to a rewrite and the thread bindings used there, on build paths that satisfy the file’s inherited module predicates. It resolves thread imports on each build path, including explicit and glob imports from a parent module. Different setters or checked joins can provide coverage on different paths, as long as every build that can run the rewrite gives it a timestamp. Exceeding the configuration limit for a claim reports incomplete analysis. The diagnostic uses evidence from the claim, its potential rewrites and their call paths, and the corresponding conditional code and imports. A parent-thread setter covers a worker rewrite only after a checked join or scope return; checked joins in guaranteed operands of standard assertions also count, including assertions that require `join().is_ok()` or reject `join().is_err()`, while joins in operands that can short-circuit and joins in assertion failure messages do not count. Tail-expression joins retain the execution order of their enclosing closure or block. Operations inside a shared worker retain their local order, including a parent setter after a checked join of a nested rewriting worker. A worker setter covers a parent rewrite only when the rewrite precedes the spawn; joining does not order the setter after parent writes between spawn and join. Between distinct workers, a checked completion of the rewrite before the timestamp worker is spawned establishes coverage; overlapping workers do not. Thread imports that resolve execution APIs and the conditional attributes that cover those imports count as change evidence. When a setter supplies coverage on some builds, the imports that select its runner also count on builds where coverage is missing. A `// test-lint: allow <rule> <reason>` comment exempts its own line and the line below it; `xtask/src/test_lint.rs` lists the rules and their ids. `cargo xtask test-lint --all` lists every hit in the workspace by crate and rule, and does not fail.
+
+### Paths in tests
+
+The tests run on Linux, macOS and Windows. On Windows, paths are written with `\` between names, letter case does not matter, and `std::fs::canonicalize` returns paths that start with `\\?\`. To write a test that passes on every system:
+
+- Compare `Path`s, not their text: `assert!(same_path(Path::new(&found), &dir.join("sub/a.png")))`. Use `vectorcraft_engine::cmd::findfiles::same_path` to compare components. On Windows it ignores letter case and removable `\\?\` prefixes. On Linux and macOS, unequal paths differing only in case return false. Paths requiring a verbatim prefix, such as `report.ai.`, remain distinct from their unprefixed spellings on Windows.
+- When the text itself is under test, join one name at a time (`dir.join("sub").join("a.png").to_string_lossy()`). `dir.join("sub/a.png")` keeps the `/` on Windows (`path-text`).
+- Build paths with `Path::join`, not `format!("{}/a.png", dir.display())` (`path-format`).
+- For a folder's real path, call `vectorcraft_engine::cmd::findfiles::real_path`. It calls `canonicalize` and removes the `\\?\` prefix, which a script's file access refuses (`verbatim-path`). It keeps the prefix when a name cannot be written without it, such as a folder name that ends in a dot.
+
+`cargo xtask test-lint` checks these three rules in tests, and in production code only in the files that `FILE_ACCESS` in `xtask/src/test_lint/os_paths.rs` lists. Code that a `cfg` keeps off Windows is left out.
+
+### Tests that fail on one system only
+
+The pull request gate runs on Linux and gives each test a process of its own. The Windows and FreeBSD runs use `cargo test`, where the unit tests of a crate are threads of one process and run side by side. Five rules find tests that pass in the gate and can fail in those runs:
+
+- `clock-step`: test code adds to a `SystemTime`, or takes from it, a duration that is not a whole number of 100 ns steps. Windows drops the rest, so `clock + Duration::from_nanos(1)` equals `clock` there. Use `Duration::from_nanos(100)` or more. The rule works out the nanoseconds through constants, locals, sums and products. An `Instant` and a plain `Duration` can take any step.
+- `shared-folder`: two tests of one file use the same folder under `std::env::temp_dir()`, and one of them, or the function that makes the folder, removes it. A process id in the name does not tell two tests of one process apart. Use `vectorcraft_testkit::TempDir`, or give each test a name of its own.
+- `shared-color`: a unit test assigns a document color profile (`edit.assignProfile`), or changes Color Settings, in the process it shares. Other tests then convert colors through that profile, also when the change is made inside `cms::with_active`. Start the test with `if !in_own_process("path::of::the_test") { return; }` (`crate::tests::in_own_process` in the engine and the renderer, `crate::testing::in_own_process` in the app). A test that starts its child process itself has to do so, and return, in the branch that runs without the child's variable or argument: `if std::env::var_os(CHILD).is_none() { … return; }`.
+- `shared-state`: a test changes another setting of the whole process with nothing that holds the tests beside it back: the hyphenation exceptions, the trimming of inner stroke lobes, the font folders, the proof view, the language pack backend, Safe Mode, or, in an integration test, a language other than English. Start the test with `in_own_process`, or hold a guard from its first line (`let _serial = serial();`) that every test reading the setting takes. A guard does not restore the setting: put the earlier value back before the guard goes away, also when the test fails, in the `Drop` of a value declared after the guard. `SETTERS` in `xtask/src/test_lint/shared_state.rs` lists the functions. The rule leaves out the only test of a file in the `tests` folder itself, and a call that sets the value in use again.
+- `cache-key`: two tests of one file call `placed_document::prime` with one literal key. The cache of placed files belongs to the process, so each test can draw the file of the other. Give each test a key of its own. The rule follows the key through the `PlacedDocument`, locals, constants, and the parameters of the file's functions and closures. It does not follow a key from `format!` or an `if`, or compare the keys of two files. It does not report two tests that each keep the guard of one lock, such as `serial()` or `TURN.lock()`, in a local until they use the key. Name a lock of another file by the same path in both tests.
+
+A value the rules cannot work out is not reported, and neither is a change to shared state that a test makes through a helper function, except for `cache-key`. `cargo xtask test-lint` does not find these two cases, so check for them in review:
+
+- A test reads state of the whole process, such as the active color settings, while another test changes it. Read it inside `cms::with_active`, or compare with a value read the same way.
+- A test finds a control in one frame and clicks it in a later one, while background work can still move it. Wait for the work to finish, then find the control and click it.
+
+### Documents compared whole
+
+Without a `created` value, `file.new` dates a document with the current time in whole seconds on desktop systems, unless `SOURCE_DATE_EPOCH` sets the time. Two documents are equal only when their dates are. A test that makes two documents and compares them (`assert_eq!(a.doc().unwrap().doc, b.doc().unwrap().doc)`) fails when a second passes between the two commands. Pass `"created": null` to `file.new` where the test makes them, or the same number for both.
+
+`document-date` reports such a comparison when it finds where the test, or the functions and closures of its file, make both documents without a date. It does not follow a helper of another file, a helper that returns early or one passed as a parameter, and it does not read a comparison inside a closure or an `async` block. It does not report a test when the test, or a function of its file that it calls, mentions `created`, `metadata` or `cfg`, replays a journal (which holds the date), changes a document directly (`doc_mut`), or opens, closes or activates one.
+
+An exported PDF, EPS or AI file holds the time of writing in the same way. Two exports of one document are unequal when a second passes between them: `assert_eq!` on the whole files then fails, and `assert_ne!` passes although the art is the same. `export-date` reports both when it finds the two `document.export`, `document.exportPdf` or `document.exportEps` commands, or the two `vectorcraft_pdf::export` calls with `PdfOptions` that have no `created` or `created: None`, through the locals, functions and closures of the file. Compare the page content or the objects read back, or write both PDF files with `PdfOptions { created: Some(0), .. }`. A PDF with page information marks or Preserve Editing holds the time of writing also with `created`. The rule does not report SVG, PNG and the other formats without a date, two files of different formats, or a test that mentions another `created`, `modified`, `metadata`, `SOURCE_DATE_EPOCH` or `cfg`.
+
+A link keeps its file's modification time only when it reads the file at least 2 s after that time. A test that writes a file, places it in two sessions and compares the two documents fails when those 2 s pass between the two reads. Give the file an old modification time (`File::set_modified`, or a test module's `settle(&path)`) before the test places it.
+
+`link-time` reports a comparison of two sessions' documents (`*a.doc == *b.doc`, or `state(&a) == state(&b)` with a function of the file that copies one and uses more of the copy than its fields and methods) in a test that writes a file and runs `file.place`, itself or through a function of its file, and sets no file time. It does not check which file a time is set on. It does not report two copies of one session's document, such as the ones before and after Undo.
+
+### Lists compared as sets
+
+`assert_eq!(names.iter().collect::<HashSet<_>>(), want.iter().collect())` passes when `names` holds a name twice. Compare a sorted `Vec` on each side. When the expected items are all different, you can keep the sets and assert the number of items as well: `assert_eq!(names.len(), 2)`.
+
+`set-compare` reports an `assert_eq!` in which one operand collects a list into a set and the test writes the other as a collection too (`.collect()`, `.into()`, `BTreeSet::from(…)`). It does not report a list whose length the test also asserts (`got.len() % 2`, `got.len() as u8` and a comparison of the length with itself state no length, and a length does not count when the list changes between the two reads, in an operand of either assertion too, or when its assertion runs only inside an `if got.len() == 2`), items that cannot repeat (map keys, a numbered list, a local that is a set), or a comparison with a set that the code under test returns. When a list repeats items by design, such as the colors of a mesh's vertices, collect it into a local first: `let colors: HashSet<_> = …`.
+
+### Tests that need a font
+
+A test that returns when a font is missing passes without checking anything. `silent-font-skip` reports such a return when neither the block that returns nor the function that looks the font up prints or asserts something. A comment is not a message, because no run shows it.
+
+- For a bundled font (Source Sans 3, Source Serif 4, Inter, JetBrains Mono), `expect` the font.
+- For a font of the craft-fonts checkout, use the pattern below. The CI jobs that build with craft-fonts set `CRAFT_FONTS_REQUIRED=1`, so a build that loses its fonts fails.
+- For any other font, print `SKIPPED: …` with the name of the font before the return.
+
+```rust
+if !db.has_family("Noto Sans Arabic") {
+    assert!(std::env::var("CRAFT_FONTS_REQUIRED").as_deref() != Ok("1"), "Noto Sans Arabic is required");
+    eprintln!("SKIPPED: needs Noto Sans Arabic");
+    return;
+}
+```
+
+Ask for the font by its name: `db.face_covering('ب')` can find another Arabic font, and the test then runs in a build that lost its own.
+
+The rule reads a lookup on `FontDb::…`, on a local or a parameter declared with `FontDb`, or on a value called `db` or `…_db`. It follows one function of the same file that looks the font up. It does not follow a function of another file.
+
+### Dialogs in the panel fixture
+
+`Panel::new(app, draw)` in the app's tests gives the app a window of its own. A dialog opened on the app before that belongs to the window the app had, so the panel's frames can leave it out. Make the panel first, open the dialog through `&mut panel.app()`, and call `panel.frame()`.
+
+`dialog-before-panel` reports a panel that draws `dialogs` when the last thing the test does with the app before making it is to open a dialog, through an `open` function of a `dialogs` module or through a function of the file whose name starts with `open`. It does not report a test that opens a dialog again through `panel.app()`.
+
+### Sections in the panel fixture
+
+An open collapsible section (`Section::new("Layout", …)`) gives its title to two nodes: the region that holds its rows, and the button in its header. `panel.rect("Layout")`, `focus`, `focused`, `hover` and `press` find the region, so a test that means the header measures or focuses the wrong node. A closed section has only the button. Ask for the header by its role: `rect_role("Layout", Role::BUTTON)`, `click_role`, `focused_role`, or `access_role` with `AccessActionKind::Focus`.
+
+The lint also fails on a hit of `section-name`, which reports these calls when a panel of the same module, or of a module around it, has a section with that title. It reports `click` only when the section is open: a section starts open unless `initially_open`, `open` or `remember` says otherwise, and a click on the title opens a closed one.
+
+### Tests that depend on the runner
+
+The test runner decides the stack of a test's thread, and the machine decides where the temporary folder is. Two rules find tests whose result depends on them:
+
+- `deep-stack`: a test nests its input 200 levels deep or more (`"[".repeat(300)` with the closing `"]".repeat(300)`, or a helper such as `nested_groups(300)`) on the stack its thread happens to have. Frames are larger on Windows, so the same walk can overflow there. Run it with `vectorcraft_testkit::with_stack(1 << 20, || …)`, or on a `std::thread::Builder` with a `stack_size`. The rule does not report 20,000 levels or more: a walk that recurses once a level overflows every test's stack there. It does not report a test that sets a stack for only some of its walks.
+- `path-word`: a test that makes a temporary folder looks for a word that the folder's path can hold. `!status.contains("note")` fails on `Saved <folder>/Untitled-1.png` when the folder's path has `note` in it, and `error.contains("links")` passes on the name of the test's own folder `eps-links`. Compare the whole text, or look for a phrase with a space or punctuation (`"with 1 note"`).
+
+### Counts and pixels that vary
+
+- `font-scan`: a test counts how often the app builds its menus (`menus.rebuilds`, `menus.tree_builds`) or runs its docked columns (`dock_runs()`). The app scans the installed fonts in the background, and the end of the scan adds a build, also in a process of the test's own. Call `vectorcraft_text::FontDb::global().family_list()` before the app draws its first frame, or before frames without input in front of the first count: it waits until the fonts are read, and menus built earlier are built once more in one of those frames (a frame that moves the pointer can put that off). The rule looks for that call in the test and in the functions of its file that it calls.
+- `render-origin`: a test draws a part of a view with `Affine::translate(…) * view`, and compares its pixels exactly with those of the whole `view`. Coordinates round differently from another origin, so a pixel on an edge or in a gradient can be one level away on some processors. Compare to within one level where a pixel differs from its neighbors, as `assert_drawn_alike` in `crates/render/src/tests/changed.rs` does, or draw both from one origin. The rule reports pixels that `copy_from_slice` puts in a frame compared whole, and pixels compared one by one in a loop over a range, also when a function gets the whole view as `&Rendered` from another function of the file. It does not report single sample points.
+
+### Values that depend on fonts or the processor
+
+- `value-skip`: a test returns when a value it computed does not fit, and only a comment says why. No log shows the comment, so the test passes without checking anything on a build with other fonts. Build the input so that the value is always there and `expect` it, or print `SKIPPED: …` before the return. The output of a test that passes shows only with `cargo test -- --nocapture`, so use `expect` when the check has to run. The rule does not report a condition that asks for a file, a font, the environment or the platform, a condition that calls a function rather than a closure of the test, or a test that changes the permissions of a file.
+- `fitted-bounds`: a test compares the `geometric_bounds()` of art that a projection or a curve fit made (`project_leaves`, `map_smooth_within` and the others in `xtask/src/test_lint/fitted_bounds.rs`) exactly with a `Rect::new` of numbers. The edges round in the last bits, so they can differ between processors. Assert that each edge is within `1e-9` of its number. The rule does not report a comparison with the bounds of other art.
+- `session-fonts`: a test about composite fonts lays out type of two sessions with `vectorcraft_text::layout(FontDb::global(), …)`. The font database holds the composite fonts of one session at a time, so the type of one session can take its glyphs from the fonts of the other. Hold `FontDb::global().lend_document_composite_fonts(&doc.composite_fonts)` while the type of a document is laid out. The rule does not report a test that lends the fonts of a document anywhere.
+- `font-version`: a test expects two reads of `dock::body_version`, `layout_inputs` or `shared_layout_inputs` to be equal. The app scans the system's fonts in the background, and the end of the scan changes these values, so the test fails when the scan ends between the reads. Hold `vectorcraft_text::test_fonts::steady_fonts(FontDb::global())` from before the app is made. An `assert_ne!` of two reads of `body_version` passes for the same reason and is reported too. The rule does not report a test that holds the fonts or waits for them before the first read, or an `assert_ne!` of the other two values. The lint fails on a hit of it.
+
+### Elements counted in SVG
+
+A test that counts the elements of an exported file by a guessed tag and compares the counts only with each other passes when the writer uses another tag: both counts are 0. `assert_eq!(drawn(&whole), 4 * drawn(&one))` is such a test when `drawn` counts `<rect` and `<path`. The lint also fails on a hit of `tag-count`, which reports it. Assert the exact number of the element the writer emits: `assert_eq!(whole.matches("<path").count(), 4)`.
+
+The rule does not report a test that expects a count of the tag to equal another value, that asserts that the tag is there (`assert!(svg.contains("<mask"))`), or that expects two counts of it to differ, in the test itself or in a function of the file that it calls. A count of 0, an upper bound and `!svg.contains("<mask")` do not count, because they also pass when the tag is absent. `drawn(&one) > 0` does not show which of two tags was found, so it counts only for a single tag.
+
+### Parameters a command does not list
+
+Most commands refuse a parameter that their params text does not list. The commands in `UNCHECKED` of `crates/engine/src/cmd/params.rs`, and the ones whose text refers to one of those with a `…` entry, skip that check: they ignore a key that their code does not read, and can still read or refuse one that the text leaves out, as `swatch.edit` refuses `swatch` beside `paint`. `s.execute("paint.setStroke", &json!({"color": "#000000", "width": 6})).unwrap()` keeps the stroke's weight, so a test that needs a wide stroke runs with a 1 pt one. The lint also fails on a hit of `unlisted-param`, which reports each such key. Use the command that takes the parameter (`stroke.set` with `weight`) or the name the text gives it (`blend`, not `blendMode`). When the command reads the parameter, add it to the params object at the start of the text.
+
+The rule reads the text the way the engine does, and the keys written in the `json!` of an `execute` or a `preview` that has to succeed: one followed by `unwrap()`, `expect(…)`, `?` or an `unwrap_or_else` that panics. When a function gives the error to its caller, with a `?`, with a `return` or as its value, also from a branch of an `if` or a `match`, the rule follows the calls to the one in the test. It follows an id and parameters through a function or a closure of the file, such as `run(&mut s, "paint.setStroke", json!({…}))`. It does not report a call that the test expects to be refused, a `replay`, a key that another command of the same function takes, parameters held in a local, or a command whose text leaves its keys open. It reads one file at a time: it reports a key in a function that gives the error to its caller with a `?` and that only other files call, even when a test there expects the refusal. Functions that call each other count as called by other files when nothing else in the file calls them. To give such a key on purpose, write `// test-lint: allow unlisted-param <reason>` on the line above it.
+
+### Waits and memory bounds
+
+The lint also fails on a hit of these three rules:
+
+- `timed-gate`: a fake, in a method of an `impl Trait for Fake`, holds a thread until the test lets it go on, and fails when a time limit runs out: `gate.recv_timeout(WAIT).expect("the test goes on")`. The limit runs while the test works on its own thread, so a busy runner fails the test. Wait with `gate.recv()`. It also ends when the test fails, because the test then drops the sender. It does not end when the test's own thread waits for the held one: the run then goes on until the job's time limit, and nextest's log names the test as `SLOW`. When the test is about code that must not wait, let the fake go on after a limit, `let _ = gate.recv_timeout(WAIT);`, and assert what the test saw. The rule does not report that form, a wait of the test itself (`started.recv_timeout(WAIT)`), which needs its limit, a value that the fake uses, or a `Drop`.
+- `unbounded-wait`: a `while` or `loop` in test code calls `yield_now`, `sleep` or `spin_loop` until another thread has done something, with no time limit. When that never happens, the test hangs until the job's time limit and the log does not name it. Use `vectorcraft_testkit::wait_until("the export to be written", || written(&file).len() == 2)`, which panics with its text after two minutes. In a crate that does not have the testkit, panic in the loop once a deadline has passed. A loop that compares the time with a limit, or that adds a number to a count in each pass and compares the count, is not reported. Neither is a loop on a thread that the test starts with `spawn(|| …)`, or a helper or a fake that holds a thread until the test sets a flag (`while !go.load(…)`), unless the test calls that helper itself.
+- `fixed-bytes`: a test asserts that `Document::retained_bytes`, `retained_bytes_each` or the `bytes` of an undo step is below a number written in digits, as in `kept < 4096`. The count holds the size of `Document` and `Node`, so a new field of one of them breaks the test. Compute the bound from `size_of::<Node>()`, or compare with `d.retained_bytes(&d.clone())`, which is what an unchanged copy keeps. A lower bound and a difference of two counts are not reported.
+
+### Waits for work that the test holds
+
+A test can hold a part of the background work with a gate, such as `let gate = store.gated();` for the next font download. If it then waits for all of that work with `app.font_downloads.join()` before `gate.go_on()`, its thread waits for a thread that waits for the test. The test hangs, or goes on when a time limit in the gate runs out. When the held work starts in one of several frames, that happens only on some runs. The lint also fails on a hit of `held-wait`, which reports such a wait. Let the held work go on first, or wait only for the part that is not held: `app.font_downloads.join_list()` waits for the font list and not for a download.
+
+The rule knows the gates listed in `GATES` of `xtask/src/test_lint/held_wait.rs`, each with the call that waits for its work: `gated()` with `join()`, `HeldLoad::new` with `finish_plugin_loads()`, `Gate::close` with `wait_link_scan()` and `shut_gate()` with `settle()`. Add a new gate there. It does not report a wait in a function that the test calls, a wait in a closure, a wait after the test passes the gate or a clone of it to other code, or a wait after the block that has the gate. It cannot tell when the held work starts, or which session does it: move a wait that comes before the held work above the `let`, and write `// test-lint: allow held-wait <reason>` above a wait of another session.
+
+### Values, messages and frames a test loses
+
+The lint also fails on a hit of these three rules:
+
+- `dropped-parse`: a test collects parsed values with `filter_map(|t| t.parse().ok())` or `flat_map(|t| t.parse())`. A value that the code wrote wrong, such as `12pt`, is then not in the list, and the assertions about the rest pass. Leave out what is no value by what it is, then `unwrap` each parse: `d.split(' ').filter(|t| !t.is_empty()).map(|t| t.parse::<f64>().unwrap())`. The rule also reads `from_str`, `from_str_radix`, a `.parse().ok()?` inside the closure, and a function or closure of the file that is passed by name. It does not report `find_map`, or a parse with a value to use instead (`.ok().unwrap_or(0)`).
+- `message-borrow`: the message of an `assert_eq!` or `assert_ne!` borrows or locks a value that a compared operand still holds, as in `assert_eq!(lefts(&panel.app()), [10.0], "{}", panel.app().ui.status)`. When the values differ, the test panics with `RefCell already mutably borrowed` instead of its message, and with a `Mutex` it hangs. Bind the compared value to a local first, or let a helper take the panel and borrow the app itself. `assert!` drops the values of its condition before it writes the message, so it is not reported.
+- `dropped-frame`: `let _ = ctx.run_ui(…)` or `drop(ctx.run_ui(…))` throws away the output of an egui frame. egui panics when it drops texture changes that nobody applied, so the test fails as soon as the frame draws a new letter or image. End the call with `.textures_delta.clear()` or `.drop_without_applying_deltas()`.
+
+### Maximums of an empty list
+
+`points.iter().map(off).fold(0.0, f64::max)` is 0.0 when there are no points, so `assert!(worst < 0.5)` passes when the code under test gives none. The lint also fails on a hit of `empty-maximum`, which reports an `assert!` that puts a number above such a maximum when the start value of the `fold` is already below that number. Assert the entries as well: `assert_eq!(points.len(), 8)` where the number is known, or `assert!(!points.is_empty())`.
+
+The rule follows the maximum through a local and through a function or a closure of the file. It does not report a collection whose entries the test writes out, such as an array or a range. It does not report a test that shows entries either: one where another assertion reads the collection or what it comes from, or that takes an entry with `points[0]` or `points.first().unwrap()`. A second upper bound, an `.all(…)`, `!points.iter().any(…)` and `worst.is_finite()` do not count, because they pass without entries. An assertion inside a function that the test calls is not checked. When the test may have no entries, write `// test-lint: allow empty-maximum <reason>` above the assertion.
+
+### Checks that some path is filled
+
+`assert!(paths(&art).iter().any(|(_, fill, _)| *fill))` passes when the code under test fills the box around the shape, or another path of the page. The lint also fails on a hit of `fill-presence`, which reports an `assert!` of an `.any(…)` that looks only at the fill of each entry: the `fill` or `filled` of a tuple, or whether `x.appearance` has a fill. Check the shape of the filled path as well: compare its bounds or its edges with the expected ones, or check that its fill covers a point inside the shape and leaves out a point outside it.
+
+The rule does not report a list that a `filter`, `skip` or `take` narrows, or a test that also asserts that no entry of another list is filled. It does not report a test that uses the list for more than its length or a second such check, for example one that loops over it, reads `paths[0]` or passes it to a function. An assertion inside a function that the test calls is not checked. When any filled path is enough, write `// test-lint: allow fill-presence <reason>` above the assertion.
+
+### Checks that a picture has a color
+
+`assert!(img.pixels().any(|p| p.0 == [255, 0, 0, 255]))` passes when the code under test draws the red in the wrong place. The lint also fails on a hit of `color-presence`, which reports an `assert!` of an `.any(…)` over every pixel of a picture, when the closure compares the whole pixel with a color or limits two or more of its red, green and blue. Look at the pixels where the color belongs instead: `assert_eq!(img.get_pixel(20, 30).0, [255, 0, 0, 255])`.
+
+The rule does not report a check for any ink (`p[3] > 0`, `*p != Color32::WHITE`, or an upper limit on each channel) or for one channel, a check of a cropped picture, or a test that also asserts that no pixel of another picture has the color, as before and after a command. It does not report a test that uses the picture for anything else, for example one that reads a pixel or the size of it, compares it with another picture or passes it to a function, or a check of the paints in a list of paths or swatches. An assertion inside a function that the test calls is not checked. When the place is not known, as with random grain, write `// test-lint: allow color-presence <reason>` above the assertion.
+
+### Edits of a stroke that is not there
+
+`Appearance::basic(fill, stroke, width)` puts the fill in `items[0]` and the stroke in `items[1]`, also when the stroke is `Paint::None`. An effect on that `items[1]` draws nothing, so a test that means a second fill checks nothing. The lint also fails on a hit of `unpainted-stroke`, which reports `n.appearance.items[1].effects_mut()` and `edit(&mut n.appearance.items[1])` when the rule can follow `n` to an `Appearance::basic` with a fill and with `Paint::None` for the stroke. Edit the entry that has the paint, or give the object a stroke.
+
+The rule does not report an object that has no fill either, because a symbol instance has its effects on such a row. It does not report a test that sets the stroke, replaces the entries or passes `&mut n` on, an `edit` of the same file that names a paint, assigns the entry or passes it on, or an `edit` of another file whose name says that it paints, such as `with_stroke`. When the missing stroke is the point of the test, write `// test-lint: allow unpainted-stroke <reason>` above the edit.
+
+### Bounds of paths that draw nothing
+
+`doc.walk(|n| if matches!(n.kind, NodeKind::Path { .. }) { boxes.extend(n.geometric_bounds()) })` takes a path without a fill and a stroke like any other. A test that compares the boxes passes when the art loses its paint, and fails when an unpainted path is added that changes nothing on the page. The lint also fails on a hit of `unpainted-bounds`, which reports a `walk` in test code whose closure keeps the bounds of the paths with `push`, `extend` or `union` and reads nothing else of an object than its kind and its bounds. Take only the paths that draw, `n.appearance.has_drawn_fill() || n.appearance.has_drawn_stroke()`, or assert in the closure that each path does. The appearance of a compound path paints its members, whose own appearance can be empty, so take the `NodeKind::Compound` there. When the test also has to notice a path without paint, keep whether each path draws next to its bounds.
+
+The rule does not report a closure that reads the appearance, the id or the name of the object, that reads a field of the path or passes the object or its path to a function, that takes other objects than paths too, that takes only clipping paths, that has a `match`, an `else`, a `return` or a `!`, or that only counts paths. When a path without paint is the point of the test, write `// test-lint: allow unpainted-bounds <reason>` above the `walk`.
+
+### Objects a test looks up by id
+
+A new document counts ids from 2, and `Document::insert` does not raise the count to the id of the object it takes. `bake_document` and `bake` give the art they make the next ids, so `out.node(NodeId(900))` can be a piece of another object once there is enough art. The lint also fails on a hit of `written-id`, which reports two lookups:
+
+- A lookup by an id written out in the test, in a document that a bake made from a `Document::new`. Call `d.fix_next_id()` after the last `insert`, or `d.raise_next_id(10_000)` on the new document. The first also gives new ids to objects outside the layers, such as symbol art, when two have the same id. The second changes no id.
+- A lookup of the id 1 after the test inserts an object as `NodeId(1)`. The layer of a new document has the id 1 and is found first. Give the object another id.
+
+The rule follows a document through locals and through the functions of the file, and an id through a local, a list of numbers and a parameter. It does not report a document that it cannot follow to `Document::new`, or one that the test takes an id from with `alloc_id`. A call in a closure, such as `d.fix_next_id()`, counts only when the closure runs before the bake. A closure that a value keeps, as in `Some(|| d.fix_next_id())`, runs only where the test uses that value.
+
+### Swatches a test adds
+
+A new document has the default swatches of `base_swatches` in `crates/color/src/swatch.rs`, such as "Red", "Teal", "Black" and "Sunset". A link by name, `Document::swatch` and `swatch.edit` use the first swatch of the name. When a test pushes its own "Teal", it reads the default one, and `swatch.new` names the new swatch "Teal 2".
+
+`default-swatch` reports a test that adds a swatch under such a name with `d.swatches.push(…)` or `d.swatches.extend(…)` on a new document, or with `swatch.new` when the test uses the name again after the command in a statement that mentions a swatch. Use a name the default palette lacks ("Brand", "Lagoon"). When the name itself is under test, put the swatch first with `d.swatches.insert(0, …)`, or delete the default one before the new one is added. A test that writes the numbered name ("Teal 2") is not reported, and neither is a document or a name that the rule cannot follow, such as a document from a helper of another file. To exempt a line, write `// test-lint: allow default-swatch <reason>` on it or on the line above.
+
+### Brushes a test takes
+
+`vectorcraft_brush::defaults()[0]` is "3 pt. Round" until someone adds a brush in front of it. The test then runs on a brush of another type, and `if let BrushKind::Calligraphic(c) = &mut lib[0].kind` skips its edit without a message. The lint also fails on a hit of `default-brush`, which reports a test that takes a brush by its position (`[0]`, `first()`, `last()`, `remove(0)`, `iter().next()`) from `defaults()` or from the `library(&d)` of a new document. It also reports an `if let` without an `else` on the `kind` of such an entry of any document's library. Look the brush up by its name, `vectorcraft_brush::find(&d, "3 pt. Round").unwrap()`, or by its kind.
+
+The rule does not report an assertion about the name of the entry, a list that the test has changed, or an entry that it has replaced. Apart from such an `if let`, it also leaves out the library of a document that it cannot follow to `Document::new` or in which the test has stored brushes. To exempt a line, write `// test-lint: allow default-brush <reason>` on it or on the line above.
+
+## Tests
+
+Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifiers. `Mods::CMD` is the platform command key, and `Mods::CTRL` is physical Control. Use the fixture context's platform when simulating another operating system. Test both macOS and Windows when a shortcut distinguishes the two keys.
+
+- `cargo xtask test` runs the workspace's unit and integration tests with
+  [cargo-nextest](https://nexte.st) when it is installed (`cargo install cargo-nextest --locked`),
+  otherwise with `cargo test`, and then the doctests (`cargo test --workspace --doc`), which nextest
+  doesn't run. `cargo xtask ci` runs the same two as its `test` and `doctests` steps.
+- The test build leaves out the examples (`--lib --bins --tests`); clippy (`--all-targets`) still
+  checks them.
+- PDF open consumers compose the embedded-font preference before Text As without cloning the
+  composed options again; explicit options win in both synchronous and background opens.
+  `opening::tests::synchronous_and_background_pdf_open_honor_embedded_font_preferences_and_overrides`
+  exercises both paths with a generated embedded font and checks rendered font ownership (#9286).
+- Each crate has one integration-test binary: its test files are modules of `tests/it/main.rs`. Run
+  one file's tests with `cargo nextest run -p vectorcraft-svg --test it roundtrip::` (or `cargo test`
+  with the same arguments). A new test file gets a `mod` line in `main.rs`.
+- A test file stays a binary of its own (`tests/<name>.rs`) when it changes process-wide state that
+  other tests would see, because `cargo test` runs a binary's tests as threads of one process (nextest
+  runs each test in its own process). In `crates/engine/tests`: the Color Settings
+  (`color_settings.rs`), the font database and Fonts folder (`removed_font.rs`, `font_folder.rs`,
+  `font_install.rs`, `text_import_fuzz.rs`), installed plug-ins (`plugin_export.rs`, `plugin_fuzz.rs`), Trim Inner Stroke
+  Lobes on Tight Curves (`trim_inner_lobes.rs`, and the file of that name in `crates/effects/tests`), the working
+  directory (`open_relative_path.rs`) and every command run with junk parameters
+  (`command_sweep.rs`); the `system_fonts` tests of `vectorcraft-text` and `vectorcraft-pdf` too. The
+  fuzz files under Robustness › Fuzzing keep their own binaries, so a deeper search runs alone, and so
+  do `affinity_artboards`, `affinity_text` and `affinity_corpus`, which the Affinity corpus workflow
+  names.
+- The dev profile builds the workspace crates with line tables only (`debug = "line-tables-only"`),
+  so panics and backtraces still name file and line, and dependencies without debug info. For a
+  debugger session, `CARGO_PROFILE_DEV_DEBUG=true cargo build` gives full debug info.
 
 ## Robustness: VectorCraft never crashes
 
@@ -227,6 +652,10 @@ parameters. Shipped code therefore never panics. Anything that can fail returns 
 `Option`), the caller handles or propagates it, and the user sees an error message.
 
 ### Enforced by lints
+
+The clipboard timeout failure helper is compiled for Linux/BSD workers and unit tests; production
+macOS reads synchronously. Keep helper target gates aligned with their callers instead of disabling
+dead-code warnings across the workspace.
 
 `Cargo.toml` denies these clippy lints for the whole workspace, and `cargo xtask ci` runs clippy with
 `-D warnings`. The gate targets the current stable Rust (`rust-version` in `Cargo.toml` is only the
@@ -241,7 +670,8 @@ in the code:
 | `todo!`, `unimplemented!` | don't merge unfinished paths; return an error that says what isn't supported |
 
 `clippy.toml` allows `unwrap`, `expect` and `panic` inside `#[test]` and `#[cfg(test)]` code.
-Integration-test files under `tests/` and `examples/`, and the `testkit` crate, opt out with
+Integration tests (`tests/it/main.rs` and the test files that are binaries of their own), examples
+and the `testkit` crate opt out with
 `#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]`. Tests use `panic!("…")`
 instead of `unreachable!()`.
 
@@ -305,7 +735,155 @@ Alignment buttons are physical (Align Left is left in either direction). New typ
 Hebrew grows to the left of a point type's anchor. Imported text keeps its own alignment, and SVG
 import pins the direction SVG implies (left to right unless `direction: rtl`).
 
-Vertical type keeps its logical order down the column. SVG export outlines text with right-to-left
-lines (with a warning) until it is written with `direction`/`unicode-bidi`; PDF and raster exports
-use the laid-out glyphs. No font is bundled for these scripts: the installed fonts' fallback
+Vertical type keeps its logical order down the column. SVG export writes bidirectional type
+as live text with `direction`/`unicode-bidi` where the bidi algorithm puts every line in the laid-out
+order, and as outlines (with a warning) otherwise and on a path; PDF and raster exports use the
+laid-out glyphs. No font is bundled for these scripts: the installed fonts' fallback
 covers them (the web build needs a font with that coverage).
+
+## Verified PngSuite corpus
+
+`cargo xtask corpus --download` fetches the 175 original PngSuite PNGs and their redistribution
+license/README from [the pinned lunapaint mirror](https://github.com/lunapaint/pngsuite/tree/8cd768dd0d0063195174d0d01cacbd5a7d1e5605).
+Its README identifies `png/` as the original 2017-07-19 files; converted BMP/JSON files are excluded.
+Each file's SHA-256 and exact byte length are committed in `xtask/pngsuite.sha256`.
+
+Only HTTPS downloads and redirects are allowed. The manifest admits at most 256 flat filenames,
+1 MiB per file and 16 MiB total; current PNG data totals 114,649 bytes. Curl limits each download
+to its expected length, with a 10-second connect timeout and 60-second transfer timeout.
+Network fetching requires curl 8.4 or newer: earlier versions do not bound unknown-length
+responses ([curl documentation](https://curl.se/docs/manpage.html#--max-filesize)). Verified
+caches remain usable without invoking curl.
+Reads are independently bounded. Files are staged under temporary filenames, checked, then
+renamed into place; failed or substituted downloads never replace an existing oracle. The fetch
+stops on unexpected directories/symlinks or an existing staging file rather than overwriting them.
+Verified cached files need no network access. The corpus remains gitignored and optional.
+
+The original site's plain HTTP archive is no longer fetched or extracted. To refresh the suite,
+review the mirror commit, original-file list, redistribution license, sizes and hashes together;
+do not replace expected hashes automatically in response to a download mismatch.
+
+## Highlighted-text Eyedropper (2026-10-21)
+
+Switching from Type to Eyedropper preserves the highlighted character range and its overlay.
+Sampling applies enabled font and paint attributes to that range; Shift samples color only.
+Returning to Type retains the range; deselection and document changes clear stale ranges.
+Character styles cannot represent object opacity or blend modes. With Transparency enabled,
+sampling refuses a non-neutral source or target object before changing art, paint defaults,
+selection or history. Disable Transparency in Eyedropper Options to sample supported attributes
+while preserving the target object's transparency. Whole-object sampling remains unchanged.
+Regression evidence: `tests/eyedropper.rs` covers Unicode, font/paint, Undo/Redo, tool switches,
+and atomic rejection of source and target opacity/blend modes; `text_range_and_brush_sampling_options_coexist`
+covers upstream brush-key sampling. Scores and estimates unchanged.
+
+## Drag artwork between document tabs (2026-10-22)
+
+Hold a Selection-tool move over another visible document tab for 400 ms to activate it,
+then release over its canvas to copy the selected artwork. The original grab point is kept
+across different zoom levels and view rotations. The source preview is rolled back before
+the switch; source artwork, source history and the internal clipboard are preserved. Returning
+to the source tab resumes a move (Alt copies). Escape or release outside the canvas cancels.
+Changing the source revision or unexpectedly changing/closing the destination cancels a stale
+transfer; focus loss, touch cancellation and multitouch cancel too. Moving tabs under a stationary
+pointer does not activate further tabs until the pointer moves. The close icon does not activate a tab during a drag. Overflow-menu hover activation remains outside this change.
+
+Under Window › Arrange › Tile, a Selection move released over another document's pane copies the
+artwork into that document through `edit.dropSelection`, with no tab hover first. The pane becomes
+the current window, the grab point lands under the pointer in that pane's own zoom and rotation, and
+the source move is rolled back, including when the pointer enters the pane and the button is released
+in the same frame. A release over another view of the source document (Window › New Window) moves the
+artwork there with `object.move`, and Alt copies it. While the artwork is held over a pane, the cursor
+shows a copy or a move. A release over a pane's rulers or scroll bars, or after Escape, changes
+neither document. A press in another pane with no artwork carried still only makes its document
+current. Page 14 of [the help page](https://help.adobe.com/archive/en_US/illustrator/cs4/illustrator_cs4_help.pdf)
+describes documents arranged side by side, with items dragged from one document into another.
+Evidence: the `canvas::panes` tests drive real pointer frames from the current pane into another
+document's pane, back the other way, into another view, through a tab into a third document's pane,
+and off a pane's art area.
+
+The same release works for documents in floating windows (Window › Arrange › Float in Window) where
+those windows are drawn inside the main window: on the web, on Wayland and with a control channel
+attached. A Selection move released over the art area of another document's floating window copies
+the artwork into that document, and one released over the pane the main window draws while the
+current document floats copies it into the main window's document. A floating window that shows
+another view of the source document takes a move, and Alt copies. The release is taken at the start
+of the frame, before any canvas sees it, so a release in the first frame over a window still drops the
+artwork. A release on a window's title bar, rulers or scroll bars, or after Escape, changes neither
+document.
+
+A floating window that is an OS window of its own, the default on Windows, macOS and X11, takes
+artwork dragged from the main window or from another document's OS window, and artwork dragged out
+of it lands in the main window's document or another OS window's. Only the window the button was
+pressed in receives the pointer, so its position is converted through the desktop place and pixel
+density of both windows. The rules are the ones above: another document gets a copy, another view of
+the same document gets a move or, with Alt, a copy, and the document that takes the artwork gains one
+undo step and becomes the current one, its window with the keyboard. The frontmost window under the
+pointer takes the artwork: a document, panel or tab in a window behind another one there takes
+nothing, and neither does a window that was minimized or closed during the drag. The source then
+keeps its artwork where it was, as it does after Escape or a release between the windows. The app
+takes the window that had the keyboard last for the frontmost one, so with a window manager that does
+not raise a clicked window, a window that looks to be in front can take nothing where it overlaps the
+source's. An OS window takes the artwork once it has drawn a frame with the pointer over it; a
+release before that changes nothing. Dragging between separate windows is VectorCraft's own behavior.
+Wayland tells an app neither where its windows are nor where the pointer is outside them, so
+documents float inside the main window there.
+Evidence: the `doc_windows` tests drive real pointer frames from the main window's canvas into a
+floating window (rotated and zoomed, and in the frame the pointer arrives), from a floating window
+into the main window's pane, into a floating view of the same document, and onto a title bar and
+after Escape. `doc_windows/os_drag_tests.rs` does the same between OS windows, in both directions and
+from one to another, on displays of different density, by a rest on a tab of the main window,
+over a window that covers those tabs, and over a covered, minimized or closed window.
+The cited regressions assert the internal clipboard; they do not exercise the native
+system-clipboard adapter. Tab activation resets the Selection tool through
+`Session::set_active`; gesture regressions verify it is idle after switching, dropping
+and cancelling a transfer.
+
+`edit.dropSelection {sourceDocument, ids, grab, at}` uses document-scoped ids
+(`sourceDocument` is `document.inspect`’s session-unique `uid`), validates 1–10000 ids
+before editing, targets the current editable insertion context (Paste Remembers Layers does
+not reroute a drag into a matching source layer), and uses the existing
+lossless paste resource pipeline: groups, editable paths/type, images, symbols and patterns
+travel together. Same-name conflicting swatches are added under unique names to preserve
+source colours; pattern fills/strokes translate with the dropped artwork to preserve their alignment. The target receives one Undo/Redo step. Invalid or closed sources fail before
+editing. Existing artwork-to-panel drags retain their original behavior.
+
+Evidence: `tests_document_drag` drives actual tab-strip/canvas pointer frames; `tests_clipboard`
+covers resource rendering, id collisions, swatch conflicts, grab-point placement, locked-target
+refusal, excessive ids, malformed numeric parameters and atomic invalid-input refusal. A private Linux/Xvfb native build also placed an original logo group
+onto a flyer through the command API; its screenshot was inspected, source preservation and
+Undo/Redo checked. Physical mouse hover on the desktop is not covered by that native smoke test.
+Public behavior reference: [Illustrator public duplication documentation](https://helpx.adobe.com/illustrator/desktop/manage-objects/edit-objects/duplicate-objects.html).
+The tab-hover workflow follows the contributor’s requested behavior. All test artwork is original geometry/text generated locally.
+The new command and validation messages are translated in all 24 language catalogs, including Turkish.
+Scores and hour estimates are unchanged.
+
+## Revision history
+
+| Date | Change | Summary |
+|---|---|---|
+| 2026-12-02 | patch | Fonts (#10567): the Trunk hook `cargo xtask web-fonts` also publishes the interface's `startup` and `demand` faces under `fonts/ui/`, where `SERVED_FONTS` points; before, the site lacked them and the web interface drew those scripts as missing-glyph boxes. |
+| 2026-11-24 | minor | Fonts: the interface font stack is the framework's, set up by `ui_fonts()` and installed by `embed::install` (craft-fonts faces, the web's served faces, embedders); `theme::install_fonts` is gone and `interface-fonts` changes nothing. |
+| 2026-11-12 | minor | Tests (#6860): compare preset refusal roots after canonicalization and Windows display normalization; canonicalize the script fixture base before constructing `MAIN`. This keeps macOS `/var` → `/private/var` aliases from masking the case-sensitivity checks; no production-code change. |
+| 2026-11-12 | minor | Compile the clipboard failure helper only for Linux/BSD worker callers and unit tests; keep production macOS free of the unused helper without suppressing workspace dead-code warnings. |
+| 2026-11-06 | minor | Localisation: Hindi catalog, zero/one plurals, desktop and web font requirements; AI/MT draft, native review pending. |
+| 2026-10-31 | minor | Files opened while the app runs open in its window on Windows and Linux (#4892); `--new-instance` opts out. |
+| 2026-10-29 | minor | Linux clipboard: core Wayland protocol text fallback where arboard has neither data-control nor X11 (the Flatpak on GNOME).; its reads wait 2 s at most. |
+| 2026-10-29 | minor | Linux clipboard: a clipboard arboard can't open is retried after 1 s doubling to 60 s and logged once, instead of every 250 ms. |
+| 2026-10-28 | minor | Localisation: Catalan (`ca`) catalog and registry entry (every `ca-*` locale); complete under the catalog tests. |
+| 2026-10-25 | minor | Linux Wayland drag-and-drop note names eframe 0.37 (still on winit 0.30); behavior unchanged. |
+| 2026-10-23 | minor | Tests: `cargo xtask test` (nextest, then doctests), one integration-test binary per crate and the files that keep their own, the dev profile's debug info. |
+| 2026-10-21 | minor | Fonts › Leaving out the bundled fonts: vectorcraft-ui-egui's `interface-fonts` feature, and `theme::install_fonts` for an embedder that draws the panels without `VectorcraftApp::logic`. |
+| 2026-10-21 | minor | M3: highlighted-text Eyedropper sampling preserves ranges and rejects unsupported source/target transparency atomically; regression-tested; scores and estimates unchanged. |
+| 2026-10-21 | minor | Fonts › Leaving out the bundled fonts: vectorcraft-ui-egui's and vectorcraft-mcp's `bundled-fonts` features, and the engine declared without default features. |
+| 2026-10-14 | minor | Document the `bundled-fonts` feature of vectorcraft-text and vectorcraft-engine (Fonts › Leaving out the bundled fonts). |
+| 2026-10-14 | minor | Document registration of every explicitly supplied craft-fonts face after the existing script-specific prefix; empty input and web selection remain unchanged. |
+| 2026-10-13 | minor | Document pinned PngSuite files, integrity checks and download budgets (#1729). |
+
+> **Tab-drag status (2026-10-22):** updated from upstream, including the Turkish catalog and all three tab-drag translations requested in #3479; Selection-tool reset regression-checked and clipboard evidence scoped to internal state; drag lifecycle, insertion and regression contracts documented; behavior, scores and estimates unchanged.
+
+| Date | Change | Tab-drag history |
+|---|---|---|
+| 2026-10-22 | minor | Verify Selection-tool reset after tab activation, drop and cancellation; narrow clipboard evidence to the tested internal clipboard and correct documentation grammar; behavior, scores and estimates unchanged. |
+| 2026-10-22 | minor | Merge current main and complete the Turkish tab-drag labels and validation messages requested by the maintainer; all 24 catalogs covered; scores and estimates unchanged. |
+| 2026-10-22 | minor | Tab-drag follow-up: reconcile upstream progress updates and document drag lifecycle, insertion behavior and regression contracts; behavior, scores and estimates unchanged. |
+| 2026-10-22 | minor | Artwork dragged with Selection switches visible document tabs after a 400 ms hover, then copies editable artwork on canvas release; source and clipboard stay intact; scores and hours unchanged |

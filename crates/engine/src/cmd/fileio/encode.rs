@@ -2,23 +2,34 @@
 //! (unknown keys are ignored, so one params object can carry the options of several formats).
 
 use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
+use craft_geom::Rect;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use vectorcraft_doc::{Artboard, Document};
-use vectorcraft_geom::Rect;
+use vectorcraft_doc::symbol_overrides::root_shown;
+use vectorcraft_doc::{Artboard, CanvasKind, Document, Node, NodeKind, SYMBOL_SIZES, SymbolOverride};
 use vectorcraft_render::AntiAlias;
+use vectorcraft_render::addons::halftone::uncut_strokes;
+use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 use vectorcraft_render::encode::jpeg::{self, JpegOptions};
 use vectorcraft_render::encode::quantize::{Dither, PaletteOptions, Reduction};
 use vectorcraft_render::encode::tiff::{ByteOrder, TiffOptions};
 use vectorcraft_render::encode::{RasterExportOptions, RasterFormat, bmp, psd, tga};
 
-use super::super::*;
+use super::super::fileinfo::{JPEG_PACKET_TOO_LONG, fits_jpeg, xmp_packet};
+use super::super::links::LinkBase;
+use super::super::{EngineError, Result, bad, color_value, parse_range};
 use super::Format;
 use super::imagemap::{self, MapKind};
+use super::screens::ScreenSize;
 
 const C: &str = "document.export";
+
+/// The most characters of an object's name that a PSD export's warning quotes.
+const MAX_NOTE_NAME: usize = 40;
 
 /// The params that pick artboards (the fields of [`ArtboardPick`]).
 pub const ARTBOARD_PARAMS: [&str; 3] = ["artboard", "artboards", "range"];
@@ -73,16 +84,129 @@ pub struct Encoded {
     pub linked: Vec<vectorcraft_svg::LinkedImage>,
     /// Image maps, each written beside its image under the image's name (raster `imageMap`).
     pub maps: Vec<imagemap::Map>,
-    /// The encoder's warnings (features approximated or left out, options not applied yet).
+    /// The encoder's warnings: what the file leaves out of the document or writes differently
+    /// ([`NoteKind::Loss`]).
     pub warnings: Vec<String>,
+    /// The encoder's notes on the options: options not applied yet or applied another way, and
+    /// what an option turns off ([`NoteKind::Setting`]). A reply gives them after the warnings
+    /// ([`Self::notes`]).
+    pub setting_notes: Vec<String>,
     /// What joins the file's stem and the artboard name when there is a file per artboard
     /// (default `-`; EPS uses `_`, as the reference app names them).
     pub joiner: Option<&'static str>,
+    /// The areas of the document the files show, for the check of their type's fonts; `None`: the
+    /// whole of it.
+    pub(super) areas: Option<Vec<Rect>>,
+    /// An EMF, WMF or PICT that differs from the art in a way that can be seen
+    /// ([`vectorcraft_metafile::Output::changes_look`]); `false` for the other formats.
+    pub(crate) metafile_changes_look: bool,
+}
+
+/// What a note an export gives with its file is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoteKind {
+    /// Something of the document (its art, type, layers or artboards) that the file leaves out or
+    /// that reaches it changed: the format, its version or a limit can't hold it, or the export
+    /// couldn't write it.
+    Loss,
+    /// An option the export didn't apply or applied another way while the art reaches the file as
+    /// it looks, or something left out because an option turns it off.
+    Setting,
+}
+
+/// A note an export gives with its file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Note {
+    /// What the note is about.
+    pub kind: NoteKind,
+    /// The note, in English.
+    pub text: String,
+}
+
+impl Note {
+    /// A note about what the file loses ([`NoteKind::Loss`]).
+    pub fn loss(text: impl Into<String>) -> Self {
+        Self { kind: NoteKind::Loss, text: text.into() }
+    }
+
+    /// A note on the options ([`NoteKind::Setting`]).
+    pub fn setting(text: impl Into<String>) -> Self {
+        Self { kind: NoteKind::Setting, text: text.into() }
+    }
+}
+
+/// The texts of `notes` in the order a reply gives them: the losses first, then the notes on the
+/// options, each kind in the order given (the status bar names the first).
+pub fn note_texts(notes: &[Note]) -> Vec<String> {
+    let of = |kind| notes.iter().filter(move |n| n.kind == kind).map(|n| n.text.clone());
+    of(NoteKind::Loss).chain(of(NoteKind::Setting)).collect()
+}
+
+/// Add `note` to `notes` unless a note with its text is there already.
+pub(super) fn add_note(notes: &mut Vec<Note>, note: Note) {
+    if !notes.iter().any(|n| n.text == note.text) {
+        notes.push(note);
+    }
+}
+
+/// Whether `\` separates folders in a path: on Windows and on the web, where paths may come from
+/// Windows. On other platforms `\` is a character of a file name.
+const BACKSLASH_SEPARATES: bool = cfg!(any(windows, target_arch = "wasm32"));
+
+/// The length of `path`'s folder part, its last separator included.
+fn dir_len(path: &str, backslash: bool) -> usize {
+    let at = if backslash { path.rfind(['/', '\\']) } else { path.rfind('/') };
+    at.map_or(0, |i| i + 1)
+}
+
+#[cfg(test)]
+mod dir_tests {
+    #[test]
+    fn a_backslash_is_part_of_a_file_name_where_it_does_not_separate_folders() {
+        assert_eq!(super::dir_len("out/a\\b.svg", false), 4, "the file a\\b.svg is in out/");
+        assert_eq!(super::dir_len("a\\b.svg", false), 0);
+        assert_eq!(super::dir_len("out\\a\\b.svg", true), 6);
+        assert_eq!(super::dir_len("b.svg", true), 0);
+    }
 }
 
 impl Encoded {
     pub(super) fn one(bytes: Vec<u8>) -> Self {
         Self { files: vec![(None, bytes)], ..Self::default() }
+    }
+
+    /// The file `bytes` with `notes`, each in the list of its kind, in the order given.
+    pub(super) fn one_with_notes(bytes: Vec<u8>, notes: Vec<Note>) -> Self {
+        let mut enc = Self::one(bytes);
+        for n in notes {
+            match n.kind {
+                NoteKind::Loss => enc.warnings.push(n.text),
+                NoteKind::Setting => enc.setting_notes.push(n.text),
+            }
+        }
+        enc
+    }
+
+    /// Add each of `texts` to [`Self::setting_notes`] unless a note with its text is there already.
+    pub(super) fn add_setting_notes(&mut self, texts: impl IntoIterator<Item = String>) {
+        for t in texts {
+            if !self.warnings.contains(&t) && !self.setting_notes.contains(&t) {
+                self.setting_notes.push(t);
+            }
+        }
+    }
+
+    /// Every note with its kind: the warnings, then the notes on the options that aren't also
+    /// warnings.
+    pub fn kinded_notes(&self) -> Vec<Note> {
+        let settings = self.setting_notes.iter().filter(|t| !self.warnings.contains(t)).map(Note::setting);
+        self.warnings.iter().map(Note::loss).chain(settings).collect()
+    }
+
+    /// The notes' texts in the order a reply gives them ([`note_texts`]): the warnings, then the
+    /// notes on the options, each once.
+    pub fn notes(&self) -> Vec<String> {
+        note_texts(&self.kinded_notes())
     }
 
     /// Every file to write for the destination `path` (a path or a file name): the file itself
@@ -91,7 +215,7 @@ impl Encoded {
     /// under their own names, then the image maps as `{image stem}.html` or `.map`.
     pub fn named<'a>(&'a self, doc: &Document, path: &str) -> Vec<(String, Cow<'a, [u8]>)> {
         // Siblings keep the path's own separators (this runs on every platform and on the web).
-        let dir = &path[..path.rfind(['/', '\\']).map_or(0, |i| i + 1)];
+        let dir = &path[..dir_len(path, BACKSLASH_SEPARATES)];
         let sibling = |name: &str| format!("{dir}{name}");
         let mut out: Vec<(String, Cow<[u8]>)> = match self.files.as_slice() {
             [(_, bytes)] => vec![(path.to_string(), Cow::Borrowed(bytes.as_slice()))],
@@ -127,13 +251,14 @@ impl Encoded {
         out
     }
 
-    /// The one file and the warnings, when the export wrote nothing else.
-    fn single(self, f: &Format) -> Result<(Vec<u8>, Vec<String>)> {
+    /// The one file and the notes, when the export wrote nothing else.
+    fn single(self, f: &Format) -> Result<(Vec<u8>, Vec<Note>)> {
         if !self.linked.is_empty() || !self.maps.is_empty() {
             return Err(bad(C, format!("{} with linked images or an image map writes several files: use document.export", f.label)));
         }
+        let notes = self.kinded_notes();
         match <[_; 1]>::try_from(self.files) {
-            Ok([(_, bytes)]) => Ok((bytes, self.warnings)),
+            Ok([(_, bytes)]) => Ok((bytes, notes)),
             Err(_) => Err(bad(C, format!("{} writes one file per artboard here: use document.export, or name one artboard", f.label))),
         }
     }
@@ -147,7 +272,12 @@ struct RasterOptions {
     scale: Option<f64>,
     /// Pixels per inch (wins over `scale`).
     ppi: Option<f64>,
-    quality: Option<u8>,
+    /// The width of each file in pixels (wins over `height`, `ppi` and `scale`).
+    width: Option<f64>,
+    /// The height of each file in pixels (wins over `ppi` and `scale`).
+    height: Option<f64>,
+    /// JPEG and lossy WebP quality, read by [`RasterOptions::quality`].
+    quality: Option<Value>,
     background: Option<Value>,
     anti_alias: Option<String>,
     interlaced: Option<bool>,
@@ -161,6 +291,11 @@ struct RasterOptions {
     dither: Option<String>,
     dither_amount: Option<u8>,
     transparency: Option<bool>,
+    /// GIF and PNG-8 with `transparency`: none, diffusion, pattern or noise, read by
+    /// [`RasterOptions::transparency_dither`] (other formats do not check it).
+    transparency_dither: Option<Value>,
+    /// The diffusion transparency dither's strength, 0–100, read as `transparency_dither` is.
+    transparency_dither_amount: Option<Value>,
     matte: Option<Value>,
     lossless: Option<bool>,
     lzw: Option<bool>,
@@ -174,28 +309,88 @@ struct RasterOptions {
     /// PSD: Write Layers.
     layers: Option<bool>,
     max_editability: Option<bool>,
+    /// PSD: Preserve Text Editability (with layers).
+    preserve_text: Option<bool>,
     hidden_layers: Option<bool>,
+    /// Appearance of Black › Printing / Exporting (`prefs.blackOutput`); agents can set it here too.
+    rich_black: Option<bool>,
+}
+
+/// `ppi` with its scale kept within 0.01–64 pixels per point.
+fn clamped_ppi(ppi: f64) -> f64 {
+    (ppi / 72.0).clamp(0.01, 64.0) * 72.0
 }
 
 impl RasterOptions {
-    /// The render and encoder settings: `ppi`, else 72 × `scale`, within 0.01–64 pixels per point;
+    /// `quality` as given: `None` when absent or null, else a whole number 0–255 (JPEG caps it at
+    /// 100; WebP refuses more than 100), or an error naming it.
+    fn quality(&self) -> Result<Option<u8>> {
+        match &self.quality {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => v
+                .as_u64()
+                .and_then(|q| u8::try_from(q).ok())
+                .map(Some)
+                .ok_or_else(|| bad(C, format!("quality must be a whole number from 0 to 100, not {v}"))),
+        }
+    }
+
+    /// GIF and PNG-8: `transparencyDither` (absent: none, which cuts at half opacity, not
+    /// `Dither`'s own default) and `transparencyDitherAmount` (0–100, default 100), or an error.
+    fn transparency_dither(&self) -> Result<(Dither, u8)> {
+        const IDS: &str = "none, diffusion, pattern or noise";
+        let method = match &self.transparency_dither {
+            None | Some(Value::Null) => PaletteOptions::default().transparency_dither,
+            Some(Value::String(s)) => parse(Some(s), Dither::from_id, "transparencyDither", IDS)?,
+            Some(v) => return Err(bad(C, format!("transparencyDither must be {IDS}, not {v}"))),
+        };
+        let amount = match &self.transparency_dither_amount {
+            None | Some(Value::Null) => 100,
+            Some(v) => v
+                .as_u64()
+                .filter(|n| *n <= 100)
+                .and_then(|n| u8::try_from(n).ok())
+                .ok_or_else(|| bad(C, format!("transparencyDitherAmount must be a whole number from 0 to 100, not {v}")))?,
+        };
+        Ok((method, amount))
+    }
+
+    /// The pixel size each file is scaled to: `width`, else `height`; `None` when neither is set.
+    fn pixel_size(&self) -> Result<Option<ScreenSize>> {
+        let checked = |key: &str, n: f64| {
+            if n.is_finite() && n > 0.0 { Ok(n) } else { Err(bad(C, format!("{key} must be a positive number, not {n}"))) }
+        };
+        match (self.width, self.height) {
+            (Some(w), _) => checked("width", w).map(|w| Some(ScreenSize::Width(w))),
+            (None, Some(h)) => checked("height", h).map(|h| Some(ScreenSize::Height(h))),
+            (None, None) => Ok(None),
+        }
+    }
+
+    /// The render and encoder settings: `ppi`, else 72 × `scale`, else the document's resolution,
+    /// within 0.01–64 pixels per point (a `ppi` or `scale` that isn't positive is an error);
     /// `background`, else `page` (the document's background).
-    fn settings(&self, page: Option<[u8; 3]>) -> Result<RasterExportOptions> {
+    fn settings(&self, page: Option<[u8; 3]>, document_ppi: f64) -> Result<RasterExportOptions> {
         if let Some(ppi) = self.ppi.filter(|p| !(p.is_finite() && *p > 0.0)) {
             return Err(bad(C, format!("ppi must be a positive number, not {ppi}")));
         }
-        let ppi = self.ppi.unwrap_or(72.0 * self.scale.unwrap_or(1.0));
+        if let Some(scale) = self.scale.filter(|s| !(s.is_finite() && *s > 0.0)) {
+            return Err(bad(C, format!("scale must be a positive number, not {scale}")));
+        }
+        let ppi = self.ppi.unwrap_or_else(|| self.scale.map_or(document_ppi, |scale| 72.0 * scale));
         let color_model = parse(self.color_model.as_deref(), jpeg::ColorModel::from_id, "colorModel", "rgb, cmyk or gray")?;
         let embed_icc = self.embed_icc.unwrap_or(true);
         Ok(RasterExportOptions {
-            ppi: (ppi / 72.0).clamp(0.01, 64.0) * 72.0,
+            ppi: clamped_ppi(ppi),
             background: match &self.background {
                 Some(v) => background(v).map_err(|e| bad(C, e))?,
                 None => page,
             },
             anti_alias: self.anti_alias.as_deref().map(anti_alias).transpose().map_err(|e| bad(C, e))?.unwrap_or_default(),
             interlaced: self.interlaced.unwrap_or(false),
-            quality: self.quality.unwrap_or(90).min(100),
+            quality: self.quality()?.unwrap_or(90).min(100),
+            webp_lossless: self.lossless.unwrap_or(true),
+            webp_embed_icc: embed_icc,
             jpeg: JpegOptions {
                 color_model,
                 method: parse(self.method.as_deref(), jpeg::Method::from_id, "method", "baseline, optimized or progressive")?,
@@ -217,6 +412,7 @@ impl RasterOptions {
                     Some(v) => background(v).map_err(|e| bad(C, format!("matte: {e}")))?,
                     None => Some([255; 3]),
                 },
+                ..PaletteOptions::default()
             },
             tiff: TiffOptions {
                 color_model,
@@ -231,14 +427,20 @@ impl RasterOptions {
                 top_down: self.flip_rows.unwrap_or(false),
                 gray: color_model == jpeg::ColorModel::Gray,
             },
-            tga: tga::TgaOptions { depth: self.depth.unwrap_or(24) },
+            tga: {
+                let gray = color_model == jpeg::ColorModel::Gray;
+                tga::TgaOptions { depth: self.depth.unwrap_or_else(|| tga::TgaOptions::default_depth(gray)), gray }
+            },
             psd: psd::PsdOptions {
                 color_model,
                 layers: self.layers.unwrap_or(true),
                 max_editability: self.max_editability.unwrap_or(false),
+                preserve_text: self.preserve_text.unwrap_or(false),
                 hidden_layers: self.hidden_layers.unwrap_or(false),
                 embed_icc,
             },
+            rich_black: self.rich_black.unwrap_or(false),
+            xmp: None,
         })
     }
 }
@@ -253,12 +455,13 @@ fn bmp_layout(s: &str) -> Option<bool> {
 }
 
 /// Refuse options `format` can't write together: BMP and Targa depths and layouts, and colour
-/// models (BMP is RGB or grey, Targa RGB).
+/// models (BMP and Targa are RGB or grey).
 fn check_options(format: RasterFormat, o: &RasterExportOptions) -> Result<()> {
     let model = o.jpeg.color_model;
     let r = match format {
         RasterFormat::Bmp if model == jpeg::ColorModel::Cmyk => Err("BMP files are RGB or grayscale: colorModel rgb or gray".to_string()),
-        RasterFormat::Tga if model != jpeg::ColorModel::Rgb => Err("Targa files are RGB: colorModel rgb".to_string()),
+        RasterFormat::Tga if model == jpeg::ColorModel::Cmyk => Err("Targa files are RGB or grayscale: colorModel rgb or gray".to_string()),
+        RasterFormat::Psd if o.psd.preserve_text && !o.psd.layers => Err("preserveText writes type layers: it needs layers: true".to_string()),
         RasterFormat::Bmp => o.bmp.check(),
         RasterFormat::Tga => o.tga.check(),
         _ => Ok(()),
@@ -293,26 +496,1042 @@ pub(crate) fn anti_alias(id: &str) -> std::result::Result<AntiAlias, String> {
     AntiAlias::from_id(id).ok_or_else(|| format!("antiAlias `{id}`: none, art or type"))
 }
 
-/// The `useArtboards` param of a PDF, DXF or raster export (SVG has its own): `true` writes every
+/// The `useArtboards` param of a PDF, AI, DXF or raster export (SVG has its own): `true` writes every
 /// chosen artboard (default all), `false` the bounds of the visible art instead, absent one
-/// artboard (raster, DXF) or the chosen pages (PDF).
-fn use_artboards(p: &Value) -> Result<Option<bool>> {
+/// artboard (raster, DXF) or the chosen pages (PDF, AI). Errors name the command `cmd`.
+pub(super) fn use_artboards(cmd: &str, p: &Value) -> Result<Option<bool>> {
     match p.get("useArtboards") {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Bool(b)) => Ok(Some(*b)),
-        Some(v) => Err(bad(C, format!("useArtboards must be true or false, not {v}"))),
+        Some(v) => Err(bad(cmd, format!("useArtboards must be true or false, not {v}"))),
     }
 }
 
-/// A copy of `doc` with one artboard, `rect` (exports of the art's or the selection's bounds).
+/// With `useArtboards: false` in `p`: `doc` without its opacity-mask or symbol editing layer and
+/// with one artboard, the bounds of its visible art, and `p` without the artboard choice. `None`
+/// when `useArtboards` is absent, null or true. The objects that `left_out` picks (layers or
+/// objects the format leaves out, see [`hidden_nodes`]) are not measured, and a document with no
+/// other visible art is refused. `objects` says whether `left_out` can pick more than layers. The
+/// bounds hold brush art unless the format measures its page by paths ([`page_bounds`]). A layer's
+/// own appearance is measured without its template sublayers
+/// ([`Document::without_template_sublayers`]). The document returned keeps their art, on the page or
+/// off it.
+pub(super) fn art_page(
+    cmd: &str,
+    format: &str,
+    doc: &Document,
+    p: &Value,
+    objects: bool,
+    left_out: impl Fn(&Node) -> bool,
+) -> Result<Option<(Document, Value)>> {
+    if use_artboards(cmd, p)? != Some(false) {
+        return Ok(None);
+    }
+    let doc = &*doc.without_edit_modes();
+    let doc = &*doc.with_open_fills_hidden();
+    let bounds = bounds_without(&doc.without_template_sublayers(), format, objects, &left_out)
+        .ok_or_else(|| bad(cmd, "nothing to export: the document has no visible art"))?;
+    let mut q = super::export::without_artboards(p);
+    if let Some(o) = q.as_object_mut() {
+        o.remove("useArtboards");
+    }
+    Ok(Some((single_artboard(doc, bounds, "Art"), q)))
+}
+
+/// The bounds of the visible art of `doc` that a `format` file of the art's bounds draws, as
+/// [`art_page`] measures it with that format's default options: for HP-GL without what a plot
+/// leaves out ([`vectorcraft_cad::hpgl::write::plots_nothing`]), for other formats all of it (the
+/// non-printing layers a PDF leaves out depend on options chosen after the save panel). A native
+/// template file keeps its template sublayers, so they count for it. `None` when there is none,
+/// which such an export refuses.
+pub fn export_art_bounds(doc: &Document, format: &str) -> Option<Rect> {
+    let doc = &*doc.without_edit_modes();
+    let doc = &*if format == "template" { Cow::Borrowed(doc) } else { doc.without_template_sublayers() };
+    let doc = &*doc.with_open_fills_hidden();
+    let brushes = vectorcraft_brush::BrushLookup::default();
+    let plot = format == "hpgl";
+    bounds_without(doc, format, plot, &|n| plot && vectorcraft_cad::hpgl::write::plots_nothing(doc, &brushes, n))
+}
+
+/// Whether the page of a format is measured by plain paths and strokes. HP-GL plots the paths;
+/// DXF and DWG use the region to set the drawing's origin.
+pub(super) fn page_uses_paths(format: &str) -> bool {
+    matches!(format, "hpgl" | "dxf" | "dwg")
+}
+
+/// The bounds of the art of `doc` as it is held for a `format` file, including brush art unless the
+/// page uses paths.
+fn page_bounds(doc: &Document, format: &str) -> Option<Rect> {
+    if page_uses_paths(format) { vectorcraft_render::encode::art_bounds_as_held(doc) } else { vectorcraft_render::encode::output_bounds_as_held(doc) }
+}
+
+/// The bounds ([`page_bounds`]) of the visible art of `doc` with the objects that `left_out` picks hidden
+/// ([`hidden_nodes`]) and the ones in the art of the symbols that instances show taken out
+/// ([`without_nodes`]: symbol art is measured with its hidden objects). An instance of a symbol
+/// whose art is all picked or hidden inside its root is hidden too, and so is a repeat of only such
+/// objects ([`all_left_out`]). The drawn instances of a dynamic symbol that
+/// make the same appearance changes to its art are measured on a copy of the symbol of their own,
+/// in which each object is judged with those changes ([`as_drawn`]); the objects taken out of
+/// a dynamic symbol's art leave empty groups in their places, by which instances find the objects
+/// they change. Each copy keeps its symbol's 9-slice guides and natural size. An instance whose art
+/// goes through 9-slice guides at any depth is measured as its art placed through them
+/// ([`placed_instances`]), with the objects `left_out` picks hidden after placing: the guides cut
+/// the box of the whole art. Where an instance stays one, the art of a symbol with 9-slice guides,
+/// and of the symbols whose instances are in that art at any depth ([`sliced_art`]), is measured
+/// whole. A Repeater that places its sources by their boxes is measured as the copies it draws, each
+/// placed by its symbol's whole art ([`with_placed_copies`]). Where it stays a Repeater, the
+/// instances in its sources ([`boxed_art`]) show a copy of their symbol with its whole art. With
+/// `objects`, `left_out` can pick more than layers: an
+/// instance whose own effect uses its art, or whose art a compound shape or an effect around it is
+/// made from, is then measured on a copy of its symbol ([`with_used_symbols`]) with only picked
+/// layers taken out, and stays an instance when its symbol has 9-slice guides.
+fn bounds_without(doc: &Document, format: &str, objects: bool, left_out: &dyn Fn(&Node) -> bool) -> Option<Rect> {
+    let brushes = vectorcraft_brush::BrushLookup::default();
+    let (with_used, used) = objects.then(|| with_used_symbols(doc, &brushes)).flatten().unzip();
+    let (doc, used) = (with_used.as_ref().unwrap_or(doc), used.unwrap_or_default());
+    let with_copies = with_placed_copies(doc, &brushes, left_out, &used);
+    let doc = with_copies.as_ref().unwrap_or(doc);
+    let separator = free_separator(doc);
+    let is_used = |name: &str| used.contains(name) || name.rsplit_once(separator.as_str()).is_some_and(|(base, _)| used.contains(base));
+    // The symbols instances show (the first of each name).
+    let mut names = HashSet::new();
+    let shown: Vec<usize> = doc.symbols.iter().enumerate().filter(|(_, s)| names.insert(s.name.as_str())).map(|(i, _)| i).collect();
+    // The sets of appearance changes the drawn instances of each dynamic symbol make to its art;
+    // `None` for a symbol with more than `MAX_ART_COPIES`, which is measured whole.
+    let mut sets: HashMap<&str, Option<Vec<Vec<&SymbolOverride>>>> =
+        shown.iter().filter_map(|i| doc.symbols.get(*i)).filter(|s| s.dynamic).map(|s| (s.name.as_str(), Some(Vec::new()))).collect();
+    if !sets.is_empty() {
+        let mut walked = HashSet::new();
+        for l in &doc.layers {
+            drawn_changes(doc, l, left_out, true, &mut walked, &mut sets);
+        }
+    }
+    // Each set of changes gets a copy of its symbol, appended after the symbols, which the instances
+    // that make those changes show instead.
+    let variant = |symbol: &str, n: &Node| -> Option<String> {
+        let k = sets.get(symbol)?.as_ref()?.iter().position(|c| *c == own_changes(n))?;
+        Some(format!("{symbol}{separator}{k}"))
+    };
+    let mut copies: Vec<(usize, &[&SymbolOverride])> = Vec::new();
+    let remapped_doc = sets.values().flatten().any(|v| !v.is_empty()).then(|| {
+        let mut d = doc.clone();
+        for l in &mut d.layers {
+            if let Some(n) = remapped(l, &variant) {
+                *l = n;
+            }
+        }
+        for s in &mut d.symbols {
+            if let Some(n) = remapped(&s.art, &variant) {
+                s.art = n;
+            }
+        }
+        for i in &shown {
+            let Some(s) = d.symbols.get(*i).cloned() else { continue };
+            for (k, c) in sets.get(s.name.as_str()).into_iter().flatten().flatten().enumerate() {
+                copies.push((d.symbols.len(), c.as_slice()));
+                let name = format!("{}{separator}{k}", s.name);
+                copy_placement(&mut d, &s.name, &name);
+                d.symbols.push(vectorcraft_doc::Symbol { name, ..s.clone() });
+            }
+        }
+        d
+    });
+    let src = remapped_doc.as_ref().unwrap_or(doc);
+    let whole = sliced_art(src);
+    // The symbols to measure with the changes their instances make (`None` for a static symbol),
+    // without the dynamic symbols measured whole.
+    let entries: Vec<(usize, Option<&[&SymbolOverride]>)> = shown
+        .iter()
+        .filter_map(|i| src.symbols.get(*i).map(|s| (*i, s)))
+        .filter(|(_, s)| !s.dynamic || sets.get(s.name.as_str()).is_some_and(Option::is_some))
+        .map(|(i, s)| (i, s.dynamic.then_some(&[][..])))
+        .chain(copies.iter().map(|(i, c)| (*i, Some(*c))))
+        .collect();
+    // The symbols whose art `left_out` leaves nothing of, those that only hold instances of such
+    // symbols included. An instance draws the art whatever the visibility of its root.
+    let mut empty: HashSet<&str> = HashSet::new();
+    while let Some(s) = entries.iter().find_map(|(i, c)| {
+        src.symbols.get(*i).filter(|s| {
+            !is_used(&s.name)
+                && !empty.contains(s.name.as_str())
+                && all_left_out(src, &brushes, &root_shown(&s.art), left_out, &empty, *c, &mut Vec::new())
+        })
+    }) {
+        empty.insert(&s.name);
+    }
+    // An instance of one of them, or a repeat of only what `left_out` leaves nothing of, is picked too.
+    let left_out = &|n: &Node| {
+        left_out(n)
+            || match &n.kind {
+                NodeKind::SymbolInstance { symbol, .. } => empty.contains(symbol.as_str()) && !has_effects(src, &brushes, n),
+                NodeKind::Repeat(_) => all_left_out(src, &brushes, n, left_out, &empty, None, &mut Vec::new()),
+                _ => false,
+            }
+    };
+    // The instances whose art goes through 9-slice guides, at any depth, are measured as their art
+    // placed by those guides without the objects `left_out` picks, and without a clip group that
+    // holds only such objects.
+    let layers = hidden_nodes(src, &brushes, &src.layers, left_out, MemberUse::Nothing);
+    let mut placing = holding(src, &whole);
+    placing.retain(|name| !is_used(name));
+    let layers = if placing.is_empty() {
+        layers
+    } else {
+        let picked = &|n: &Node| {
+            left_out(n)
+                || matches!(n.kind, NodeKind::Group { clip: true, .. }) && all_left_out(src, &brushes, n, left_out, &empty, None, &mut Vec::new())
+        };
+        let mut budget = 0;
+        let from = layers.as_deref().unwrap_or(&src.layers);
+        Some(from.iter().map(|l| placed_instances(src, &brushes, l, &placing, picked, &mut budget, 0).unwrap_or_else(|| l.clone())).collect())
+    };
+    // An effect around an instance of an `empty` symbol can keep the instance shown.
+    let picked_layer = |n: &Node| matches!(n.kind, NodeKind::Layer { .. }) && left_out(n);
+    let symbols: Vec<(usize, Arc<Node>)> = entries
+        .iter()
+        .filter_map(|(i, c)| {
+            let s = src.symbols.get(*i).filter(|s| !whole.contains(s.name.as_str()))?;
+            let layers_only = is_used(&s.name) || empty.contains(s.name.as_str());
+            let picked: &dyn Fn(&Node) -> bool = if layers_only { &picked_layer } else { left_out };
+            without_nodes(src, &brushes, &s.art, picked, *c, &mut Vec::new()).map(|art| (*i, art))
+        })
+        .collect();
+    if layers.is_none() && symbols.is_empty() {
+        return page_bounds(src, format);
+    }
+    let copy = |symbol: &str| format!("{symbol}{separator}placed");
+    let boxed = boxed_art(src);
+    // A whole copy of each `boxed` symbol, after the symbol's name, when any of them loses objects.
+    let changes = symbols.iter().any(|(i, _)| src.symbols.get(*i).is_some_and(|s| boxed.contains(s.name.as_str())));
+    let mut names = HashSet::new();
+    let placed: Vec<(String, vectorcraft_doc::Symbol)> = src
+        .symbols
+        .iter()
+        .filter(|s| changes && boxed.contains(s.name.as_str()) && names.insert(s.name.as_str()))
+        .map(|s| {
+            let art = remapped(&s.art, &|symbol, _| Some(copy(symbol))).unwrap_or_else(|| s.art.clone());
+            (s.name.clone(), vectorcraft_doc::Symbol { name: copy(&s.name), art, ..s.clone() })
+        })
+        .collect();
+    let mut d = remapped_doc.unwrap_or_else(|| doc.clone());
+    if let Some(layers) = layers {
+        d.layers = layers;
+    }
+    for (i, art) in symbols {
+        if let Some(s) = d.symbols.get_mut(i) {
+            s.art = art;
+        }
+    }
+    if !placed.is_empty() {
+        for n in d.layers.iter_mut().chain(d.symbols.iter_mut().map(|s| &mut s.art)) {
+            if let Some(new) = with_boxed_sources(n, &copy) {
+                *n = new;
+            }
+        }
+    }
+    for (from, s) in placed {
+        copy_placement(&mut d, &from, &s.name);
+        d.symbols.push(s);
+    }
+    page_bounds(&d, format)
+}
+
+/// The shortest run of NUL characters that no symbol name of `doc` holds: a symbol's name followed
+/// by it and a suffix is a name that no symbol of `doc` has.
+fn free_separator(doc: &Document) -> String {
+    let longest = |name: &str| name.split(|c| c != '\0').map(str::len).max().unwrap_or(0);
+    "\0".repeat(doc.symbols.iter().map(|s| longest(&s.name)).max().unwrap_or(0) + 1)
+}
+
+/// Give symbol `to` of `d` the 9-slice guides and the natural size that symbol `from` has.
+fn copy_placement(d: &mut Document, from: &str, to: &str) {
+    if let Some(guides) = d.symbol_nine_slice(from) {
+        d.set_symbol_nine_slice(to, Some(guides));
+    }
+    if let Some(size) = d.unknown.get(SYMBOL_SIZES).and_then(|m| m.get(from)).cloned()
+        && let Some(sizes) = d.unknown.get_mut(SYMBOL_SIZES).and_then(Value::as_object_mut)
+    {
+        sizes.insert(to.to_string(), size);
+    }
+}
+
+/// The names of the symbols of `doc` with 9-slice guides, and of the symbols whose instances are in
+/// the art of those at any depth.
+fn sliced_art(doc: &Document) -> HashSet<&str> {
+    nested_symbol_art(doc, doc.symbols.iter().map(|s| s.name.as_str()).filter(|name| doc.symbol_nine_slice(name).is_some()).collect())
+}
+
+/// The most objects [`with_placed_copies`] makes for one document.
+const MAX_PLACED_COPIES: usize = 100_000;
+
+/// `doc` with each Repeater that places its sources by their boxes
+/// ([`vectorcraft_doc::RepeatSpec::places_sources_by_box`]) made a group of the copies it draws
+/// ([`PlacedCopies::placed`]), when a source shows a symbol whose art, or the art of a symbol in it, holds
+/// an object that `left_out` picks or that the changes of an instance can make it pick. The copies
+/// are laid out by the whole art, as the file draws them, so taking objects out of the art afterwards
+/// does not move them. Repeaters in the art of a dynamic symbol, of a symbol in `used`
+/// ([`with_used_symbols`]), of one placed through 9-slice guides ([`sliced_art`]) and of one that such
+/// a Repeater places ([`boxed_art`]) stay Repeaters: instances find the objects they change by their
+/// places, and the others are placed by the box of their art. So do the Repeaters of symbols whose
+/// art goes through 9-slice guides at any depth, since each copy would hold that art placed anew.
+/// `None` when there is no such Repeater.
+fn with_placed_copies(
+    doc: &Document,
+    brushes: &vectorcraft_brush::BrushLookup,
+    left_out: &dyn Fn(&Node) -> bool,
+    used: &HashSet<String>,
+) -> Option<Document> {
+    let boxed = boxed_art(doc);
+    if boxed.is_empty() {
+        return None;
+    }
+    let mut names = HashSet::new();
+    let mut losing = HashSet::new();
+    for s in doc.symbols.iter().filter(|s| names.insert(s.name.as_str())) {
+        let mut picked = false;
+        s.art.walk(&mut |n| picked = picked || left_out(n));
+        if picked {
+            losing.insert(s.name.as_str());
+        }
+    }
+    // An instance's changes can make `left_out` pick objects that it does not pick in the art itself.
+    for n in doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)) {
+        n.walk(&mut |n| {
+            if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+                && !own_changes(n).is_empty()
+            {
+                losing.insert(symbol.as_str());
+            }
+        });
+    }
+    let sliced = sliced_art(doc);
+    let guided = holding(doc, &sliced);
+    let mut losing = holding(doc, &losing);
+    if losing.is_disjoint(&boxed) {
+        return None;
+    }
+    losing.retain(|name| !guided.contains(name));
+    // The symbols shown on the layers that are drawn, whose art takes from the most objects made.
+    let mut shown = Vec::new();
+    for l in doc.layers.iter().filter(|l| l.visible && !left_out(l)) {
+        l.walk(&mut |n| {
+            if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+                shown.push(symbol.as_str());
+            }
+        });
+    }
+    let shown = nested_symbol_art(doc, shown);
+    let mut copies = PlacedCopies { doc, brushes, left_out, losing, guided, left: MAX_PLACED_COPIES };
+    let layers: Vec<_> = doc.layers.iter().map(|l| copies.placed(l)).collect();
+    let arts: Vec<_> = doc
+        .symbols
+        .iter()
+        .map(|s| {
+            let name = s.name.as_str();
+            if s.dynamic || !shown.contains(name) || used.contains(name) || sliced.contains(name) || boxed.contains(name) {
+                return None;
+            }
+            // An instance draws the art whatever the visibility of its root.
+            copies.placed(&root_shown(&s.art))
+        })
+        .collect();
+    if layers.iter().chain(&arts).all(Option::is_none) {
+        return None;
+    }
+    let mut d = doc.clone();
+    for (n, new) in d.layers.iter_mut().chain(d.symbols.iter_mut().map(|s| &mut s.art)).zip(layers.into_iter().chain(arts)) {
+        if let Some(new) = new {
+            *n = new;
+        }
+    }
+    Some(d)
+}
+
+/// What [`with_placed_copies`] makes the copies of Repeaters with.
+struct PlacedCopies<'a> {
+    doc: &'a Document,
+    brushes: &'a vectorcraft_brush::BrushLookup,
+    left_out: &'a dyn Fn(&Node) -> bool,
+    /// The symbols whose art can lose objects.
+    losing: HashSet<&'a str>,
+    /// The symbols whose art goes through 9-slice guides at any depth.
+    guided: HashSet<&'a str>,
+    /// How many more objects the copies can take.
+    left: usize,
+}
+
+impl PlacedCopies<'_> {
+    /// `n` with each drawn Repeater in it, and in its layers and groups at any depth, that places
+    /// instances of the `losing` symbols by their boxes made a group of the copies it draws; `None`
+    /// when it holds none. A clipped Repeater, which is measured by its boundary, one that its
+    /// boundary's effects distort, one with an effect or paint of its own or in a layer or group with
+    /// either ([`has_effects`]), one in a Shaper group, a clipping path or another live object, one
+    /// that shows a `guided` symbol, and one whose copies would take more objects than are `left`
+    /// stay Repeaters.
+    fn placed(&mut self, n: &Arc<Node>) -> Option<Arc<Node>> {
+        if !n.visible || (self.left_out)(n) || n.extras().shaper.is_some() || has_effects(self.doc, self.brushes, n) {
+            return None;
+        }
+        match &n.kind {
+            NodeKind::Repeat(spec) => {
+                let clipped = matches!(&spec.kind, vectorcraft_doc::RepeatKind::Repeater(grid) if grid.clipped);
+                if clipped || spec.distorted() || !spec.places_sources_by_box() {
+                    return None;
+                }
+                let (mut loses, mut guided) = (false, false);
+                for source in spec.repeated() {
+                    source.walk(&mut |n| {
+                        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+                            loses |= self.losing.contains(symbol.as_str());
+                            guided |= self.guided.contains(symbol.as_str());
+                        }
+                    });
+                }
+                if !loses || guided {
+                    return None;
+                }
+                // Each copy is a group of every source, or of one of them.
+                let sources = spec.repeated().iter().map(|source| source.count_with_masks());
+                let most = if spec.draws_sources_apart() { sources.max().unwrap_or(0) } else { sources.fold(0, usize::saturating_add) };
+                self.left = self.left.checked_sub(spec.instances(Some(self.doc)).saturating_mul(most.saturating_add(1)))?;
+                let mut group = (**n).clone();
+                group.kind = NodeKind::Group { children: spec.expand(Some(self.doc)).into_iter().map(Arc::new).collect(), clip: false };
+                Some(Arc::new(group))
+            }
+            NodeKind::Layer { .. } | NodeKind::Group { .. } => {
+                let mut clipping = n.clips();
+                with_children(n, &mut |c| if std::mem::take(&mut clipping) { None } else { self.placed(c) })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The names of the symbols of `doc` whose instances are in the sources of a Repeater that places
+/// its copies by the box of its sources ([`vectorcraft_doc::RepeatSpec::places_sources_by_box`]), and
+/// of the symbols whose instances are in the art of those at any depth. Taking objects out of that
+/// art would move the copies.
+fn boxed_art(doc: &Document) -> HashSet<&str> {
+    let mut names = Vec::new();
+    for n in doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)) {
+        n.walk(&mut |n| {
+            let NodeKind::Repeat(spec) = &n.kind else { return };
+            if !spec.places_sources_by_box() {
+                return;
+            }
+            for source in spec.repeated() {
+                source.walk(&mut |n| {
+                    if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+                        names.push(symbol.as_str());
+                    }
+                });
+            }
+        });
+    }
+    nested_symbol_art(doc, names)
+}
+
+/// `n` with the instances in the sources of its Repeaters that place their copies by those sources'
+/// box ([`boxed_art`]) made instances of the symbol `copy` names; `None` when it has none.
+fn with_boxed_sources(n: &Arc<Node>, copy: &dyn Fn(&str) -> String) -> Option<Arc<Node>> {
+    let boxed = matches!(&n.kind, NodeKind::Repeat(spec) if spec.places_sources_by_box());
+    with_children(n, &mut |c| if boxed { remapped(c, &|symbol, _| Some(copy(symbol))) } else { with_boxed_sources(c, copy) })
+}
+
+/// What the layers and groups around an object draw with besides what the object draws itself, each
+/// taking in the ones before it.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum MemberUse {
+    /// Nothing.
+    Nothing,
+    /// The shapes of its paths, type and live objects, which a fill or stroke paints. An image or a
+    /// symbol instance adds none.
+    Shapes,
+    /// Its box too, which a geometry effect and Crop Marks place their result by. The box of a symbol
+    /// instance is there its placed 20 × 20 square ([`Node::geometric_bounds`]), whatever its art.
+    Boxes,
+    /// The art of symbol instances too, which a compound shape and a Pathfinder, 3D or Vector
+    /// Halftone effect are made from.
+    SymbolArt,
+}
+
+impl MemberUse {
+    /// What is drawn with the members of `n`, a layer or group that `self` is drawn with, or what
+    /// an instance's own appearance uses when `self` is `Nothing`. Raster effects and color
+    /// adjustments take nothing. A compound shape without paint of its own draws only for the
+    /// paint or effect of what is around it.
+    fn inside(self, doc: &Document, brushes: &vectorcraft_brush::BrushLookup, n: &Node) -> Self {
+        use vectorcraft_render::effects;
+        let combined = n.appearance.effects.iter().any(|e| e.visible && effects::is_pathfinder(&e.id));
+        let own = if combined || effects::has_revolve(n) || effects::has_solid(n) || effects::addons::halftone::has_halftone(n) {
+            Self::SymbolArt
+        } else if effects::has_geometry(&n.appearance.effects) || effects::has_crop_marks(n) {
+            Self::Boxes
+        } else if vectorcraft_cad::hpgl::write::paints(doc, brushes, n) || has_painting_rows(n) {
+            Self::Shapes
+        } else {
+            Self::Nothing
+        };
+        let used = self.max(own);
+        if n.is_compound_shape() && used != Self::Nothing { Self::SymbolArt } else { used }
+    }
+}
+
+/// `doc` with each instance whose art its own effects use ([`MemberUse::Boxes`],
+/// [`MemberUse::SymbolArt`] or [`has_painting_rows`]), or whose art the layers and groups around it
+/// draw with ([`MemberUse::SymbolArt`]), or that has a Repeater color, made an instance of a copy
+/// of its symbol, in whose art the instances at any depth show such copies too, and the names of
+/// the copies. Compound shapes in dynamic symbol art use the art of their instances, since an
+/// override can give them paint.
+/// `None` when there is no such instance.
+fn with_used_symbols(doc: &Document, brushes: &vectorcraft_brush::BrushLookup) -> Option<(Document, HashSet<String>)> {
+    let separator = free_separator(doc);
+    let copy = |symbol: &str| format!("{symbol}{separator}used");
+    let mut used = HashSet::new();
+    let layers: Vec<_> = doc.layers.iter().map(|l| used_instances(doc, brushes, l, MemberUse::Nothing, &copy, &mut used)).collect();
+    let arts: Vec<_> = doc
+        .symbols
+        .iter()
+        .map(|s| {
+            // An override can paint any compound shape in dynamic symbol art.
+            let around = if s.dynamic { MemberUse::Shapes } else { MemberUse::Nothing };
+            // An instance draws the art whatever the visibility of its root.
+            used_instances(doc, brushes, &root_shown(&s.art), around, &copy, &mut used)
+        })
+        .collect();
+    if used.is_empty() {
+        return None;
+    }
+    let mut d = doc.clone();
+    for (l, new) in d.layers.iter_mut().zip(layers) {
+        if let Some(n) = new {
+            *l = n;
+        }
+    }
+    for (s, new) in d.symbols.iter_mut().zip(arts) {
+        if let Some(n) = new {
+            s.art = n;
+        }
+    }
+    let names = nested_symbol_art(doc, used.iter().map(String::as_str).collect());
+    let mut copies = HashSet::new();
+    for s in doc.symbols.iter().filter(|s| names.contains(s.name.as_str())) {
+        let name = copy(&s.name);
+        // The first symbol of a name is the one instances show.
+        if copies.insert(name.clone()) {
+            copy_placement(&mut d, &s.name, &name);
+            let art = remapped(&s.art, &|symbol, _| Some(copy(symbol))).unwrap_or_else(|| s.art.clone());
+            d.symbols.push(vectorcraft_doc::Symbol { name, art, ..s.clone() });
+        }
+    }
+    Some((d, copies))
+}
+
+/// `n`, which `around` is drawn with, with the visible instances in it whose own effects use their
+/// art ([`MemberUse::Boxes`], [`MemberUse::SymbolArt`] or [`has_painting_rows`]), or whose
+/// surroundings draw with their art ([`MemberUse::SymbolArt`]), or that have or receive a Repeater
+/// color, made instances of the symbol `copy` names, and the names of their own symbols added to
+/// `used`; `None` when there is none.
+fn used_instances(
+    doc: &Document,
+    brushes: &vectorcraft_brush::BrushLookup,
+    n: &Arc<Node>,
+    around: MemberUse,
+    copy: &dyn Fn(&str) -> String,
+    used: &mut HashSet<String>,
+) -> Option<Arc<Node>> {
+    use vectorcraft_doc::RepeatKind;
+    use vectorcraft_doc::repeater::{BackdropMode, RepeaterGeometry};
+    if !n.visible {
+        return None;
+    }
+    if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+        if around != MemberUse::SymbolArt
+            && MemberUse::Nothing.inside(doc, brushes, n) < MemberUse::Boxes
+            && !has_painting_rows(n)
+            && n.extras().repeater_color.is_none()
+        {
+            return None;
+        }
+        used.insert(symbol.clone());
+        return remapped(n, &|symbol, _| Some(copy(symbol)));
+    }
+    // A Repeater that samples colors paints its copies with them, a clear gradient included.
+    if let NodeKind::Repeat(spec) = &n.kind
+        && matches!(&spec.kind, RepeatKind::Repeater(g) if g.backdrop.colorizer == BackdropMode::BackdropContent
+            || (g.geometry == RepeaterGeometry::Recursion && g.recursion_options.sample_colors))
+    {
+        return with_children(n, &mut |c| {
+            let around = if spec.boundary().is_some_and(|b| Arc::ptr_eq(b, c)) { around } else { MemberUse::SymbolArt };
+            used_instances(doc, brushes, c, around, copy, used)
+        });
+    }
+    let container = matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. });
+    let around = if container { around.inside(doc, brushes, n) } else { around };
+    with_children(n, &mut |c| used_instances(doc, brushes, c, around, copy, used))
+}
+
+/// The named symbols and those whose instances are in their art at any depth.
+fn nested_symbol_art<'a>(doc: &'a Document, mut todo: Vec<&'a str>) -> HashSet<&'a str> {
+    let mut arts: HashMap<&str, &Arc<Node>> = HashMap::new();
+    for s in &doc.symbols {
+        arts.entry(s.name.as_str()).or_insert(&s.art);
+    }
+    let mut found = HashSet::new();
+    while let Some(name) = todo.pop() {
+        if !found.insert(name) {
+            continue;
+        }
+        if let Some(&art) = arts.get(name) {
+            art.walk(&mut |n| {
+                if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+                    todo.push(symbol.as_str());
+                }
+            });
+        }
+    }
+    found
+}
+
+/// The names of the symbols of `doc` in `sliced`, and of the symbols whose art holds an instance of
+/// one of those at any depth.
+fn holding<'a>(doc: &'a Document, sliced: &HashSet<&'a str>) -> HashSet<&'a str> {
+    let mut held_by: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut seen = HashSet::new();
+    for s in doc.symbols.iter().filter(|s| seen.insert(s.name.as_str())) {
+        s.art.walk(&mut |n| {
+            if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+                held_by.entry(symbol.as_str()).or_default().push(s.name.as_str());
+            }
+        });
+    }
+    let mut found = HashSet::new();
+    let mut todo: Vec<&str> = sliced.iter().copied().collect();
+    while let Some(name) = todo.pop() {
+        if found.insert(name) {
+            todo.extend(held_by.get(name).into_iter().flatten().copied());
+        }
+    }
+    found
+}
+
+/// The most instances deep [`placed_instances`] places symbol art.
+const MAX_PLACED_DEPTH: usize = 32;
+
+/// `n` with each instance of the `placing` symbols in it, and in its layers and groups at any depth,
+/// made a group with the instance's appearance that holds the instance's art (with its changes and
+/// stain) as `doc` places it, through the symbol's 9-slice guides when it has them, without the
+/// objects `picked` picks ([`without_nodes`]; hidden when it picks the whole art); `None` when `n`
+/// holds no such instance, or is hidden. An instance on a perspective grid, one
+/// [`MAX_PLACED_DEPTH`] instances deep, one in another kind of object (a blend, for example), one in
+/// a clipping path, where instances add nothing to the region ([`Node::clip_shapes`]), and one whose
+/// art would take the objects placed in all (`budget`) past [`vectorcraft_doc::MAX_SYMBOL_NODES`]
+/// stay instances.
+/// Their symbols' art is measured whole, as taking objects out of it would change the box the
+/// guides cut, and the page can come out larger than the plot.
+fn placed_instances(
+    doc: &Document,
+    brushes: &vectorcraft_brush::BrushLookup,
+    n: &Arc<Node>,
+    placing: &HashSet<&str>,
+    picked: &dyn Fn(&Node) -> bool,
+    budget: &mut u64,
+    depth: usize,
+) -> Option<Arc<Node>> {
+    // Hidden art is not plotted, and placing it would take from the budget of the art that is.
+    if !n.visible {
+        return None;
+    }
+    match &n.kind {
+        NodeKind::SymbolInstance { symbol, xf } => {
+            if !placing.contains(symbol.as_str()) || depth >= MAX_PLACED_DEPTH || n.projection().is_some() {
+                return None;
+            }
+            let sym = doc.symbols.iter().find(|s| s.name == *symbol)?;
+            let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n);
+            let most = doc.symbol_slice_map(symbol, *xf).map_or(art.count_with_masks() as u64, |m| m.most_placed(&art, doc));
+            if budget.saturating_add(most) > vectorcraft_doc::MAX_SYMBOL_NODES {
+                return None;
+            }
+            let art = Arc::new(doc.place_symbol_art(symbol, &art, *xf)?);
+            *budget = budget.saturating_add(art.count_with_masks() as u64);
+            let art = placed_instances(doc, brushes, &art, placing, picked, budget, depth + 1).unwrap_or(art);
+            let art = if picked(&art) {
+                let mut hidden = (*art).clone();
+                hidden.visible = false;
+                Arc::new(hidden)
+            } else {
+                without_nodes(doc, brushes, &art, picked, None, &mut Vec::new()).unwrap_or(art)
+            };
+            let mut g = (**n).clone();
+            g.appearance.effects = vectorcraft_doc::symbol_overrides::art_effects(n);
+            g.kind = NodeKind::Group { children: vec![art], clip: false };
+            Some(Arc::new(g))
+        }
+        NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
+            let mut out: Option<Vec<Arc<Node>>> = None;
+            for (i, c) in children.iter().enumerate().skip(usize::from(n.clips())) {
+                if let Some(new) = placed_instances(doc, brushes, c, placing, picked, budget, depth)
+                    && let Some(slot) = out.get_or_insert_with(|| children.clone()).get_mut(i)
+                {
+                    *slot = new;
+                }
+            }
+            out.map(|c| {
+                let mut m = (**n).clone();
+                if let Some(children) = m.children_mut() {
+                    *children = c;
+                }
+                Arc::new(m)
+            })
+        }
+        _ => None,
+    }
+}
+
+/// The appearance changes instance `n` makes to its symbol's art, without those that change nothing.
+fn own_changes(n: &Node) -> Vec<&SymbolOverride> {
+    n.extras().symbol_overrides.iter().filter(|o| !o.is_empty()).collect()
+}
+
+/// `n` with each instance at any depth that `variant` gives another symbol (from the instance's
+/// symbol and the instance) made an instance of that symbol, keeping its Template Repeater name;
+/// `None` when none is.
+fn remapped(n: &Arc<Node>, variant: &dyn Fn(&str, &Node) -> Option<String>) -> Option<Arc<Node>> {
+    if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+        let name = variant(symbol, n)?;
+        let mut m = (**n).clone();
+        if m.name.as_deref().is_none_or(str::is_empty) {
+            m.name = Some(symbol.clone());
+        }
+        if let NodeKind::SymbolInstance { symbol, .. } = &mut m.kind {
+            *symbol = name;
+        }
+        return Some(Arc::new(m));
+    }
+    with_children(n, &mut |c| remapped(c, variant))
+}
+
+/// `n` with each child that `change` gives another object for replaced by that object; `None` when
+/// it gives none.
+fn with_children(n: &Node, change: &mut dyn FnMut(&Arc<Node>) -> Option<Arc<Node>>) -> Option<Arc<Node>> {
+    let children = n.children()?;
+    let mut out: Option<Vec<Arc<Node>>> = None;
+    for (i, c) in children.iter().enumerate() {
+        if let Some(new) = change(c)
+            && let Some(slot) = out.get_or_insert_with(|| children.clone()).get_mut(i)
+        {
+            *slot = new;
+        }
+    }
+    out.map(|c| {
+        let mut m = n.clone();
+        if let Some(children) = m.children_mut() {
+            *children = c;
+        }
+        Arc::new(m)
+    })
+}
+
+/// Whether `n` is hidden, picked by `left_out`, an instance of one of the `empty` symbols, or a
+/// layer or a group holding only such objects (its clipping path among them when it clips), or a
+/// repeat whose copies, in the colors they sample, are only such objects. A Shaper group, a Repeater
+/// distorted by its boundary's effects, or a layer, group, repeat or instance whose own effect or
+/// fill or stroke draws with its members ([`has_effects`]), is none of these unless it is hidden or
+/// picked. In the art of a dynamic symbol (`changed`, the changes an instance makes to it; `n` is at
+/// place `at`), each object is judged with those changes ([`as_drawn`]); none of them names an object
+/// in a repeat.
+fn all_left_out(
+    doc: &Document,
+    brushes: &vectorcraft_brush::BrushLookup,
+    n: &Node,
+    left_out: &dyn Fn(&Node) -> bool,
+    empty: &HashSet<&str>,
+    changed: Option<&[&SymbolOverride]>,
+    at: &mut Vec<u32>,
+) -> bool {
+    let m = as_drawn(n, changed, at);
+    !n.visible
+        || left_out(&m)
+        || !has_effects(doc, brushes, &m)
+            && n.extras().shaper.is_none()
+            && match &n.kind {
+                NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => children.iter().enumerate().all(|(i, c)| {
+                    at.push(i as u32);
+                    let out = all_left_out(doc, brushes, c, left_out, empty, changed, at);
+                    at.pop();
+                    out
+                }),
+                NodeKind::SymbolInstance { symbol, .. } => empty.contains(symbol.as_str()),
+                NodeKind::Repeat(spec) => {
+                    !spec.distorted()
+                        && spec.repeated_as_painted().iter().all(|c| all_left_out(doc, brushes, c, left_out, empty, None, &mut Vec::new()))
+                }
+                _ => false,
+            }
+}
+
+/// Add the sets of appearance changes that the instances in `n` and its subtree make to the art of
+/// the symbols `sets` names, each set once, and those of the instances in the art of the symbols the
+/// instances show (`walked`, the symbols already looked in). With `hidden` (in a layer), the
+/// instances that are hidden or that `left_out` picks, and those in such an object, are left out.
+/// In symbol art every instance counts, since an instance of the symbol can change the objects
+/// that hold it. A symbol with more than [`MAX_ART_COPIES`] sets gets `None`.
+fn drawn_changes<'a>(
+    doc: &'a Document,
+    n: &'a Node,
+    left_out: &dyn Fn(&Node) -> bool,
+    hidden: bool,
+    walked: &mut HashSet<&'a str>,
+    sets: &mut HashMap<&'a str, Option<Vec<Vec<&'a SymbolOverride>>>>,
+) {
+    if hidden && (!n.visible || left_out(n)) {
+        return;
+    }
+    if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+        let changes = own_changes(n);
+        if let Some(entry) = sets.get_mut(symbol.as_str())
+            && !changes.is_empty()
+        {
+            let full = match entry {
+                Some(list) if !list.contains(&changes) && list.len() < MAX_ART_COPIES => {
+                    list.push(changes);
+                    false
+                }
+                Some(list) => !list.contains(&changes),
+                None => false,
+            };
+            if full {
+                *entry = None;
+            }
+        }
+        if walked.insert(symbol.as_str())
+            && let Some(s) = doc.symbols.iter().find(|s| s.name == *symbol)
+        {
+            drawn_changes(doc, &s.art, left_out, false, walked, sets);
+        }
+    }
+    for c in n.children().into_iter().flatten() {
+        drawn_changes(doc, c, left_out, hidden, walked, sets);
+    }
+}
+
+/// The most copies of one dynamic symbol's art [`bounds_without`] measures, one for each set of
+/// appearance changes its instances make; a symbol whose instances make more sets is measured whole.
+const MAX_ART_COPIES: usize = 64;
+
+/// `n`, the object at place `at` of a symbol's art, with the appearance changes `changed` that an
+/// instance makes to it applied in their order; `n` itself for the art of a symbol that is not
+/// dynamic (`changed` is `None`) and when no change names `at`.
+fn as_drawn<'a>(n: &'a Node, changed: Option<&[&SymbolOverride]>, at: &[u32]) -> Cow<'a, Node> {
+    let here: Vec<SymbolOverride> =
+        changed.into_iter().flatten().filter(|o| o.path == at).map(|o| SymbolOverride { path: Vec::new(), ..(*o).clone() }).collect();
+    if here.is_empty() {
+        return Cow::Borrowed(n);
+    }
+    let mut m = n.clone();
+    vectorcraft_doc::symbol_overrides::apply(&mut m, &here);
+    Cow::Owned(m)
+}
+
+/// Whether a fill or stroke of `n` has a visible live-effect plug-in that paints the pieces it
+/// returns, even with clear paint. A symbol instance uses only its topmost fill and stroke, each
+/// when visible and above 0% opacity.
+fn has_painting_rows(n: &Node) -> bool {
+    use vectorcraft_plugins::effect::{paints_output, plugin_id};
+    let paints = |i: &[vectorcraft_doc::Effect]| i.iter().any(|e| e.visible && plugin_id(&e.id).is_some_and(paints_output));
+    if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+        n.appearance.fill().is_some_and(|f| f.visible && f.opacity > 0.0 && paints(&f.effects))
+            || n.appearance.stroke().is_some_and(|s| s.visible && s.opacity > 0.0 && paints(&s.effects))
+    } else {
+        n.appearance.items.iter().any(|i| vectorcraft_render::effects::draws_effects(n, i) && paints(i.effects()))
+    }
+}
+
+/// Whether `n` has a visible effect that draws with the objects it holds ([`MemberUse::inside`]), or
+/// a fill or stroke of its own that paints or whose plug-in does. Raster effects and color
+/// adjustments draw nothing for an object that draws nothing. The fill of a symbol instance only
+/// stains the solid colors of its art and its stroke draws nothing, so neither paints on its own.
+fn has_effects(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, n: &Node) -> bool {
+    let used = MemberUse::Nothing.inside(doc, brushes, n);
+    if matches!(n.kind, NodeKind::SymbolInstance { .. }) { used >= MemberUse::Boxes || has_painting_rows(n) } else { used != MemberUse::Nothing }
+}
+
+/// `n` without the objects that `left_out` picks in it, when it is a layer or a group, and in the
+/// layers and groups in it at any depth; `None` when it picks none of them. A clipping layer or
+/// group keeps its clipping path, its first object, with all but the sublayers `left_out` picks in
+/// it, and a Shaper group and a layer or group with an effect or a fill or stroke that draws with
+/// its members ([`has_effects`]) keep all they hold. In the art of a dynamic symbol (`changed`, the
+/// changes an instance makes to it, as for [`all_left_out`]; `n` is at place `at`), each object is
+/// judged with those changes ([`as_drawn`]), and an object taken out leaves an empty group in its
+/// place.
+fn without_nodes(
+    doc: &Document,
+    brushes: &vectorcraft_brush::BrushLookup,
+    n: &Arc<Node>,
+    left_out: &dyn Fn(&Node) -> bool,
+    changed: Option<&[&SymbolOverride]>,
+    at: &mut Vec<u32>,
+) -> Option<Arc<Node>> {
+    let (NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip }) = &n.kind else { return None };
+    if has_effects(doc, brushes, &as_drawn(n, changed, at)) || n.extras().shaper.is_some() {
+        return None;
+    }
+    let mut taken = false;
+    let kept: Vec<Arc<Node>> = children
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| {
+            let clipping = *clip && i == 0;
+            at.push(i as u32);
+            let out = if clipping {
+                // An object that paints nothing still shapes the region.
+                let sublayers = |n: &Node| n.is_layer() && left_out(n);
+                Some(without_nodes(doc, brushes, c, &sublayers, changed, at).inspect(|_| taken = true).unwrap_or_else(|| c.clone()))
+            } else if left_out(&as_drawn(c, changed, at)) {
+                taken = true;
+                changed.map(|_| Arc::new(Node::group(c.id, Vec::new())))
+            } else {
+                Some(without_nodes(doc, brushes, c, left_out, changed, at).inspect(|_| taken = true).unwrap_or_else(|| c.clone()))
+            };
+            at.pop();
+            out
+        })
+        .collect();
+    taken.then(|| {
+        let mut new = (**n).clone();
+        if let NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } = &mut new.kind {
+            *children = kept;
+        }
+        Arc::new(new)
+    })
+}
+
+/// The `rect` param of a raster export: `[x, y, width, height]` in points, y down. `None` when
+/// absent; an error when it is not four finite numbers with a positive size, when the format isn't
+/// a raster one, or when it comes with an artboard choice (`rect` is the area, so those would
+/// contradict it). The image size limits are checked with the scale, as for an artboard.
+pub(super) fn page_rect(f: &Format, p: &Value) -> Result<Option<Rect>> {
+    let v = match p.get("rect") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(v) => v,
+    };
+    if !f.raster {
+        return Err(bad(C, format!("rect applies to raster formats, not {}", f.label)));
+    }
+    if let Some(k) = ARTBOARD_PARAMS.iter().chain(["useArtboards"].iter()).find(|k| p.get(**k).is_some_and(|v| !v.is_null())) {
+        return Err(bad(C, format!("rect and {k} contradict each other: give the area or the artboards")));
+    }
+    let nums: Option<Vec<f64>> = v.as_array().filter(|a| a.len() == 4).and_then(|a| a.iter().map(Value::as_f64).collect());
+    let Some(&[x, y, w, h]) = nums.as_deref() else {
+        return Err(bad(C, "rect is [x, y, width, height] in points"));
+    };
+    let (x1, y1) = (x + w, y + h);
+    if !(x.is_finite() && y.is_finite() && w > 0.0 && h > 0.0 && x1.is_finite() && y1.is_finite()) {
+        return Err(bad(C, "rect needs finite numbers and a positive width and height"));
+    }
+    Ok(Some(Rect::new(x, y, x1, y1)))
+}
+
+/// The artboards a raster export writes of a document with `count` of them: with `use_artboards` on,
+/// the ones `pick` names (default all), one file each; else the one it names (default the first).
+fn raster_boards(pick: &ArtboardPick, use_artboards: Option<bool>, count: usize) -> std::result::Result<Vec<usize>, String> {
+    match use_artboards {
+        Some(true) => Ok(pick.resolve(count)?.unwrap_or_else(|| (0..count).collect())),
+        _ => Ok(vec![pick.one(count)?]),
+    }
+}
+
+/// The areas of the page that an export of `doc` in the raster format `f` with the params `p` draws:
+/// its `rect`, else its artboards. `None` when it draws the bounds of all visible art
+/// (`useArtboards: false`) and when the params do not read.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn raster_regions(doc: &Document, f: &Format, p: &Value) -> Option<Vec<Rect>> {
+    let use_artboards = use_artboards(C, p).ok()?;
+    if use_artboards == Some(false) {
+        return None;
+    }
+    if let Some(rect) = page_rect(f, p).ok()? {
+        return Some(vec![rect]);
+    }
+    let pick: ArtboardPick = options(f, p).ok()?;
+    let chosen = raster_boards(&pick, use_artboards, doc.artboards.len()).ok()?;
+    chosen.into_iter().map(|b| doc.artboards.get(b).map(|board| board.rect)).collect()
+}
+
+/// A copy of `doc` with one artboard, `rect`(exports of the art's or the selection's bounds).
 pub(super) fn single_artboard(doc: &Document, rect: Rect, name: &str) -> Document {
     with_single_artboard(doc.clone(), rect, name)
 }
 
 /// `d` with one artboard, `rect`.
 pub(crate) fn with_single_artboard(mut d: Document, rect: Rect, name: &str) -> Document {
-    d.artboards = vec![Artboard { id: 1, name: name.into(), rect, show_center_mark: false, show_cross_hairs: false }];
+    if !CanvasKind::Standard.contains_rect(rect) {
+        d.canvas = CanvasKind::Infinite;
+    }
+    d.artboards = vec![Artboard {
+        id: 1,
+        name: name.into(),
+        rect,
+        locked: false,
+        show_center_mark: false,
+        show_cross_hairs: false,
+        show_video_safe_areas: false,
+        video_ruler_pixel_aspect_ratio: 1.0,
+        color: None,
+        guide_label: None,
+    }];
     d
+}
+
+/// `nodes` with the visible objects that `left_out` picks hidden, in layers, sublayers and groups
+/// that don't clip, at any depth (what an object it picks holds is not looked at); `None` when it
+/// picks none of them. Clipping layers are looked in too, as their sublayers can be picked. In
+/// their clipping paths only layers are hidden: a hidden member does not shape the region
+/// ([`Node::clip_shapes`]), and an object that paints nothing does. What the layers and groups
+/// around `nodes` draw with (`around`) stays: only picked sublayers, images and symbol instances
+/// are hidden in one that paints its members' shapes, and only picked sublayers in one that takes
+/// more of them.
+fn hidden_nodes(
+    doc: &Document,
+    brushes: &vectorcraft_brush::BrushLookup,
+    nodes: &[Arc<Node>],
+    left_out: &dyn Fn(&Node) -> bool,
+    around: MemberUse,
+) -> Option<Vec<Arc<Node>>> {
+    let unused = |n: &Node| match around {
+        MemberUse::Nothing => true,
+        MemberUse::Shapes => matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Image(_) | NodeKind::SymbolInstance { .. }),
+        MemberUse::Boxes | MemberUse::SymbolArt => matches!(n.kind, NodeKind::Layer { .. }),
+    };
+    let mut out: Option<Vec<Arc<Node>>> = None;
+    for (i, l) in nodes.iter().enumerate() {
+        let new = if unused(l) && left_out(l) {
+            l.visible.then(|| {
+                let mut n = (**l).clone();
+                n.visible = false;
+                Arc::new(n)
+            })
+        } else {
+            let (NodeKind::Layer { children, .. } | NodeKind::Group { children, clip: false }) = &l.kind else { continue };
+            let around = around.inside(doc, brushes, l);
+            let (clip, members) = children.split_at(usize::from(l.clips()).min(children.len()));
+            let shown_clip = hidden_nodes(doc, brushes, clip, &|n| n.is_layer() && left_out(n), around);
+            let shown = hidden_nodes(doc, brushes, members, left_out, around);
+            (shown_clip.is_some() || shown.is_some()).then(|| {
+                let (clip, members) = (shown_clip.as_deref().unwrap_or(clip), shown.as_deref().unwrap_or(members));
+                let mut n = (**l).clone();
+                if let NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } = &mut n.kind {
+                    *children = clip.iter().chain(members).cloned().collect();
+                }
+                Arc::new(n)
+            })
+        };
+        if let Some(slot) = new.and_then(|new| Some((out.get_or_insert_with(|| nodes.to_vec()).get_mut(i)?, new))) {
+            *slot.0 = slot.1;
+        }
+    }
+    out
 }
 
 fn boards<T>(r: std::result::Result<T, String>) -> Result<T> {
@@ -326,11 +1545,14 @@ pub(super) fn options<T: DeserializeOwned + Default>(f: &Format, p: &Value) -> R
     T::deserialize(p).map_err(|e| bad(C, format!("{} options: {e}", f.label)))
 }
 
+/// The option in which an export of many files gives the encoder the bytes of the files it holds.
+pub(super) const HELD_BYTES: &str = "_heldBytes";
+
 /// Most pixels a side of a WebP image can have (its sizes are stored in 14 bits).
 const WEBP_SIDE: f64 = 16383.0;
 
 /// Refuse a raster export its format can't store (instead of writing an empty file). The
-/// renderer's own size limits are [`vectorcraft_render::raster_size`]'s.
+/// renderer's own size limits are [`RasterExportOptions::pixel_size`]'s.
 fn check_format_size(f: &Format, w: f64, h: f64) -> Result<()> {
     let max = match f.id {
         "webp" => WEBP_SIDE,
@@ -356,88 +1578,262 @@ pub fn encode(doc: &Document, format: &str, p: &Value) -> Result<Vec<u8>> {
 
 /// Like [`encode`], also returning the encoder's warnings (PDF and SVG: options not applied yet,
 /// features approximated or left out; every format that draws type: fonts written in the fallback
-/// font).
+/// font; PDF, EPS, SVG, EMF, WMF and the raster formats: type that doesn't fit its frame), what
+/// the file loses first ([`note_texts`]).
 pub fn encode_with_warnings(doc: &Document, format: &str, p: &Value) -> Result<(Vec<u8>, Vec<String>)> {
+    encode_with_notes(doc, format, p).map(|(bytes, notes)| (bytes, note_texts(&notes)))
+}
+
+/// Like [`encode_with_warnings`], with each note's kind ([`Encoded::kinded_notes`]).
+pub fn encode_with_notes(doc: &Document, format: &str, p: &Value) -> Result<(Vec<u8>, Vec<Note>)> {
+    encode_with_notes_and_base(doc, format, p, LinkBase::default())
+}
+
+pub(crate) fn encode_with_notes_and_base(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) -> Result<(Vec<u8>, Vec<Note>)> {
     let f = super::writable(C, Some(format), None)?;
-    encode_all(doc, f.id, p)?.single(f)
+    let enc = encode_all_with_base(doc, f.id, p, base)?;
+    // The error for a version 7 .ai of several artboards names the legacy .ai.
+    let legacy = f.id == "ai" && super::legacy_ai::wanted(C, f, p)?;
+    enc.single(&if legacy { super::legacy_ai::named(f) } else { *f })
 }
 
 /// [`encode`], with every file the export writes.
 pub fn encode_all(doc: &Document, format: &str, p: &Value) -> Result<Encoded> {
-    // Placed documents output their files' art (a native file keeps what it keeps: see
-    // `native::encode`).
-    if !matches!(format, "vectorstrike" | "vectorcraft" | "template") {
+    encode_all_with_base(doc, format, p, LinkBase::default())
+}
+
+pub(super) fn encode_all_with_base(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) -> Result<Encoded> {
+    let format = super::writable(C, Some(format), None)?.id;
+    // Formats with editing data prepare their drawn output separately from their original
+    // document. Other formats only need the placed files' art.
+    if !matches!(format, "vectorcraft" | "template" | "ai" | "pdf" | "eps" | "svg" | "svgz") {
         let (full, warnings) = crate::cmd::place::document::full_documents(doc);
+        let _reads = full.use_prepared_placed_reads();
         if !warnings.is_empty() {
-            let mut enc = encode_all_of(&full, format, p)?;
+            let mut enc = encode_all_of(&full, format, p, base)?;
             enc.warnings.extend(warnings);
             return Ok(enc);
         }
-        return encode_all_of(&full, format, p);
+        return encode_all_of(&full, format, p, base);
     }
-    encode_all_of(doc, format, p)
+    encode_all_of(doc, format, p, base)
 }
 
 /// [`encode_all`] of `doc` as it is.
-fn encode_all_of(doc: &Document, format: &str, p: &Value) -> Result<Encoded> {
+fn encode_all_of(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) -> Result<Encoded> {
     let f = super::writable(C, Some(format), None)?;
-    let mut enc = encode_files(doc, f, p)?;
-    // Formats that draw type: missing fonts come out in the fallback font (PDF and SVG say so
-    // themselves: SVG only when it outlines or embeds fonts).
-    if (f.raster || matches!(f.id, "eps" | "emf" | "wmf"))
-        && let Some(w) = crate::cmd::fonts::substitution_warning(doc)
+    if let Some(plugin) = vectorcraft_plugins::export::by_format(f.id) {
+        return plugin_file(doc, &plugin, f, p);
+    }
+    let failed = vectorcraft_render::decode_failures();
+    let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let effects_left_out = vectorcraft_render::effects::group_effects_left_out();
+    let uncut_before = uncut_strokes();
+    let (encoded, fallback) = with_lobe_fallback(|| encode_files(doc, f, p, base));
+    let mut enc = encoded?;
+    // Baking, flattening and drawing stop early when cancelled and leave a truncated result.
+    vectorcraft_doc::cancel::check()?;
+    if fallback && !enc.warnings.iter().any(|w| w == STROKE_OUTLINE_LOBES) {
+        enc.warnings.push(STROKE_OUTLINE_LOBES.into());
+    }
+    // An image the renderer couldn't decode draws nothing: say so rather than write a picture
+    // that silently lacks it.
+    if f.raster
+        && let Some(w) = crate::cmd::rasterfx::undecoded_warning(failed)
+    {
+        enc.warnings.push(w.into());
+    }
+    if let Some(w) = crate::cmd::rasterfx::rasterize_band_warning(band_fallbacks)
+        && !enc.warnings.iter().any(|note| note.as_str() == w)
+    {
+        enc.warnings.push(w.into());
+    }
+    // A native file keeps the effects: only its PDF copy, whose warnings it does not give, lacks them.
+    if !matches!(f.id, "vectorcraft" | "template") {
+        crate::cmd::rasterfx::note_group_effects(effects_left_out, &mut enc.warnings);
+    }
+    if let Some(w) = crate::cmd::rasterfx::uncut_strokes_warning(uncut_before)
+        && !enc.warnings.iter().any(|note| note == w)
+    {
+        enc.warnings.push(w.into());
+    }
+    // Formats that draw type: missing fonts come out in the fallback font. PSD, PDF and SVG
+    // check their own layer options (SVG warns only when it outlines or embeds fonts).
+    if ((f.raster && f.id != "psd") || matches!(f.id, "eps" | "emf" | "wmf" | "pict" | "hpgl" | "cmx"))
+        && let Some(w) = crate::cmd::fonts::substitution_warning(doc, &doc.layers, enc.areas.as_deref(), super::export::HiddenArtwork::Omitted)
     {
         enc.warnings.push(w);
     }
     Ok(enc)
 }
 
-/// [`encode_all`] without the font substitution warning.
-fn encode_files(doc: &Document, f: &Format, p: &Value) -> Result<Encoded> {
+/// The file exporter plug-in `plugin` writes of `doc` in its format `f`
+/// ([`vectorcraft_plugins::export`]). The plug-in is given the native file's JSON
+/// ([`vectorcraft_format::json_part`]), without an Export for Screens folder outside the read roots
+/// ([`super::access::with_readable_settings_folder`]), and `p`'s `params`, for the file `p`'s `path`
+/// names (else one named after the document) with that path's extension when the plug-in lists it,
+/// else its first. Its warnings come back with the file, as losses (the plug-in gives them no kind).
+/// A document too large to hand over with its parameters is refused before the plug-in runs
+/// ([`vectorcraft_plugins::export::TOO_LARGE`], [`too_large`]); an export
+/// a limit stops names the plug-in and the limit, with its size for this export ([`stopped`]).
+fn plugin_file(doc: &Document, plugin: &vectorcraft_plugins::Plugin, f: &Format, p: &Value) -> Result<Encoded> {
+    use vectorcraft_plugins::{Error, export};
+    let doc = doc.without_edit_modes();
+    let doc = &*super::access::with_readable_settings_folder(&doc);
+    let options = vectorcraft_format::SaveOptions { version: vectorcraft_format::version_for(doc), ..Default::default() };
+    let file = vectorcraft_format::save_with(doc, &options).map_err(|e| EngineError::Other(e.to_string()))?;
+    let path = p.get("path").and_then(Value::as_str);
+    let listed = path.map(super::extension).and_then(|e| f.extensions.iter().copied().find(|x| *x == e));
+    let extension = listed.or(f.extensions.first().copied()).unwrap_or_default();
+    let name = super::file_stem(path.unwrap_or(&super::default_name(doc, extension)));
+    let params = p.get("params").cloned().unwrap_or(Value::Null);
+    let target = export::Target { extension, name: &name };
+    let input = vectorcraft_format::json_part(&file);
+    let out = export::run(plugin, input, &params, target).map_err(|e| match e {
+        Error::Cancelled => EngineError::Cancelled,
+        Error::Params(why) => bad(C, why),
+        Error::Limit(what) if what == export::TOO_LARGE => too_large(plugin),
+        Error::Limit(what) => stopped(plugin, &what, input.len()),
+        e => EngineError::Other(e.to_string()),
+    })?;
+    // The plug-in's output, so reported as its other output errors are.
+    let invalid = || EngineError::Other(Error::Output("`dataBase64` is not valid base64".into()).to_string());
+    let bytes = vectorcraft_format::base64_decode(&out.data_base64).ok_or_else(invalid)?;
+    Ok(Encoded { warnings: out.warnings, ..Encoded::one(bytes) })
+}
+
+/// The error of an export by `plugin` of `input_bytes` of document that the limit `what` stopped
+/// ([`vectorcraft_plugins::Error::Limit`]): the plug-in by its name, the limit, and for the
+/// instruction and time budgets what this export had of them. Nothing is written then. The
+/// instructions are those `vc_run` gets ([`vectorcraft_plugins::Limits::run_fuel`]), "up to" them
+/// because a `vc_alloc` call that runs out first had the base alone.
+fn stopped(plugin: &vectorcraft_plugins::Plugin, what: &str, input_bytes: usize) -> EngineError {
+    use vectorcraft_plugins::{INSTRUCTION_BUDGET, TIME_BUDGET, export};
+    let name = exporter_name(plugin);
+    let limits = export::limits(plugin);
+    match what {
+        INSTRUCTION_BUDGET => EngineError::Other(format!(
+            "the exporter “{name}” stopped at its instruction budget (up to {} instructions for this export): no file was written",
+            limits.run_fuel(input_bytes)
+        )),
+        TIME_BUDGET => EngineError::Other(format!(
+            "the exporter “{name}” stopped at its time budget ({} s for this export): no file was written",
+            seconds(limits.wall_time_ms)
+        )),
+        _ => EngineError::Other(format!("the exporter “{name}” stopped at its {what}: no file was written")),
+    }
+}
+
+/// The error of an export by `plugin` of a document that, with its parameters, is larger than it
+/// takes ([`vectorcraft_plugins::export::TOO_LARGE`]), which it is not handed. Nothing is written then.
+fn too_large(plugin: &vectorcraft_plugins::Plugin) -> EngineError {
+    let name = exporter_name(plugin);
+    EngineError::Other(format!("the document is too large for the exporter “{name}”: no file was written"))
+}
+
+/// Exporter `plugin`'s name as errors show it.
+fn exporter_name(plugin: &vectorcraft_plugins::Plugin) -> String {
+    use vectorcraft_plugins::permissions;
+    permissions::display_text(&plugin.manifest().name, permissions::MAX_SHOWN_NAME)
+}
+
+/// `ms` milliseconds as exact seconds, without trailing zeros: 300,000 reads `300`, 1,500 reads `1.5`.
+fn seconds(ms: u64) -> String {
+    let (whole, rest) = (ms / 1000, ms % 1000);
+    if rest == 0 {
+        return whole.to_string();
+    }
+    let rest = format!("{rest:03}");
+    format!("{whole}.{}", rest.trim_end_matches('0'))
+}
+
+#[cfg(test)]
+mod seconds_tests {
+    /// Milliseconds read as exact seconds: whole ones without a point, the rest without trailing
+    /// zeros, under one second with a leading zero.
+    #[test]
+    fn milliseconds_read_as_exact_seconds() {
+        for (ms, read) in [(1_500, "1.5"), (300_000, "300"), (500, "0.5"), (1_001, "1.001")] {
+            assert_eq!(super::seconds(ms), read, "{ms} ms");
+        }
+    }
+}
+
+/// [`encode_all`], with format-specific font substitution warnings.
+fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Result<Encoded> {
     let doc = &*doc.without_edit_modes();
+    // Formats that only draw the art leave out template sublayers before any layer's own fills,
+    // strokes and effects read them. EPS and SVG do so after taking their editing data.
+    let drawn = f.raster || matches!(f.id, "dxf" | "dwg" | "emf" | "wmf" | "pict" | "hpgl" | "cmx");
+    let doc = &*if drawn { doc.without_template_sublayers() } else { Cow::Borrowed(doc) };
+    // With Don't Fill Open Paths on, they draw the art without those fills. The other formats keep
+    // the fills in the editing data they hold, and their writers leave them out of what they draw.
+    let doc = &*if drawn { doc.with_open_fills_hidden() } else { Cow::Borrowed(doc) };
     let n = doc.artboards.len();
     // SVG reads its own `useArtboards` (an SVG option).
-    let use_artboards = if f.raster || matches!(f.id, "pdf" | "dxf" | "emf" | "wmf") { use_artboards(p)? } else { None };
-    if use_artboards == Some(false) {
-        let bounds = vectorcraft_render::encode::art_bounds(doc).ok_or_else(|| bad(C, "nothing to export: the document has no visible art"))?;
+    let use_artboards =
+        if f.raster || matches!(f.id, "pdf" | "ai" | "dxf" | "dwg" | "emf" | "wmf" | "pict" | "hpgl" | "cmx") { use_artboards(C, p)? } else { None };
+    // `rect`: that area of the page, as if it were the only artboard (the document is not changed).
+    if let Some(rect) = page_rect(f, p)? {
         let mut q = super::export::without_artboards(p);
         if let Some(o) = q.as_object_mut() {
+            o.remove("rect");
             o.remove("useArtboards");
         }
-        return encode_files(&single_artboard(doc, bounds, "Art"), f, &q);
+        return encode_files(&single_artboard(doc, rect, "Rect"), f, &q, base);
+    }
+    // A PDF of the art's bounds carries no editing data (it would replace the artboards).
+    if use_artboards == Some(false)
+        && f.id == "pdf"
+        && let Some((bytes, notes)) = super::pdf::encode_art_page(C, doc, p)?
+    {
+        return Ok(Encoded::one_with_notes(bytes, notes));
+    }
+    // So does a `.ai` file of the art's bounds (a legacy version 7 `.ai` file has none to leave out).
+    if use_artboards == Some(false)
+        && f.id == "ai"
+        && let Some(enc) = super::save::encode_ai_art_page(C, f, doc, p)?
+    {
+        return Ok(enc);
+    }
+    let brushes = vectorcraft_brush::BrushLookup::default();
+    let plot = f.id == "hpgl";
+    let left_out = |n: &Node| plot && vectorcraft_cad::hpgl::write::plots_nothing(doc, &brushes, n);
+    if use_artboards == Some(false)
+        && let Some((art, q)) = art_page(C, f.id, doc, p, plot, left_out)?
+    {
+        return encode_files(&art, f, &q, base);
     }
     let bytes = match f.id {
-        "vectorstrike" | "vectorcraft" => super::native::encode(C, f, doc, p)?,
+        "vectorcraft" => return super::native::encode(C, f, doc, p),
         // A native file flagged so opening it starts a new untitled document.
         "template" => {
             let mut d = doc.clone();
             d.template = true;
-            super::native::encode(C, f, &d, p)?
+            return super::native::encode(C, f, &d, p);
         }
         "txt" => super::text::encode(doc, p)?,
-        "svg" | "svgz" => return super::svg::encode(doc, p, f.id == "svgz").map_err(|e| bad(C, e)),
-        "dxf" => return super::dxf::encode(doc, p, use_artboards),
-        // As Save As writes it (a PDF of every artboard carrying the native document).
-        "ai" => {
-            let mut q = p.clone();
-            super::save::ai_params(&mut q);
-            return super::save::encode_ai(C, f, doc, &q);
-        }
+        "svg" | "svgz" => return super::svg::encode(doc, p, f.id == "svgz", base).map_err(|e| bad(C, e)),
+        "dxf" | "dwg" => return super::dxf::encode(doc, p, use_artboards, f.id == "dwg"),
         // EPS reads its own `useArtboards` (the art's bounds unless asked).
         "eps" => return super::eps::encode(doc, p),
         "emf" => return super::metafile::encode(doc, p, use_artboards, vectorcraft_metafile::Kind::Emf),
         "wmf" => return super::metafile::encode(doc, p, use_artboards, vectorcraft_metafile::Kind::Wmf),
+        "pict" => return super::metafile::encode(doc, p, use_artboards, vectorcraft_metafile::Kind::Pict),
+        "hpgl" => return super::hpgl::encode(doc, p, use_artboards),
+        "cmx" => return super::cmx::encode(doc, f, p, use_artboards),
+        "ai" => return super::save::encode_ai(C, f, doc, p),
         "pdf" => {
-            let (bytes, warnings) = super::pdf::encode(C, doc, p)?;
-            return Ok(Encoded { warnings, ..Encoded::one(bytes) });
+            let (bytes, notes) = super::pdf::encode(C, doc, p)?;
+            return Ok(Encoded::one_with_notes(bytes, notes));
         }
         "png" | "jpg" | "webp" | "gif" | "png8" | "tiff" | "bmp" | "tga" | "psd" => {
             let o: RasterOptions = options(f, p)?;
             // New Document → Background Contents: White makes the export opaque, unless `background`
             // says otherwise (JPEG has no alpha: white either way).
             let page = (doc.setup.background == vectorcraft_doc::Background::White).then_some([255; 3]);
-            let settings = o.settings(page)?;
-            let scale = settings.scale();
+            let mut settings = o.settings(page, doc.raster_ppi())?;
+            let size = o.pixel_size()?;
             let format = match f.id {
                 "png" => RasterFormat::Png,
                 "jpg" => RasterFormat::Jpeg,
@@ -449,39 +1845,145 @@ fn encode_files(doc: &Document, f: &Format, p: &Value) -> Result<Encoded> {
                 "psd" => RasterFormat::Psd,
                 _ => RasterFormat::WebP,
             };
+            if format == RasterFormat::WebP
+                && let Some(q) = o.quality()?.filter(|q| *q > 100)
+            {
+                return Err(bad(C, format!("quality {q}: WebP quality is 0–100")));
+            }
+            if matches!(format, RasterFormat::Gif | RasterFormat::Png8) {
+                (settings.palette.transparency_dither, settings.palette.transparency_dither_amount) = o.transparency_dither()?;
+            }
             check_options(format, &settings)?;
             // Use Artboards: one file per chosen artboard (default all); else the one chosen.
-            let chosen = match use_artboards {
-                Some(true) => boards(o.boards.resolve(n))?.unwrap_or_else(|| (0..n).collect()),
-                _ => vec![boards(o.boards.one(n))?],
-            };
+            let chosen = boards(raster_boards(&o.boards, use_artboards, n))?;
             // JPEG Options → Image Map.
             let map = match (format, o.image_map.as_deref()) {
                 (RasterFormat::Jpeg, Some(m)) => MapKind::from_id(m).ok_or_else(|| bad(C, format!("imageMap `{m}`: none, client or server")))?,
                 _ => MapKind::None,
             };
+            // The artboards' background colors, behind the art (a transparent background too).
+            let filled = super::export::with_artboard_fills(doc, p, chosen.iter().copied()).map_err(|e| bad(C, e))?;
+            let doc = &*filled;
             let mut enc = Encoded::default();
+            // File Info as an XMP packet (PNG and PNG-8 take text chunks instead, below).
+            if matches!(format, RasterFormat::Jpeg | RasterFormat::Tiff | RasterFormat::WebP | RasterFormat::Psd) {
+                settings.xmp = xmp_packet(doc.info_title(), &doc.metadata);
+                if format == RasterFormat::Jpeg && settings.xmp.as_deref().is_some_and(|xmp| !fits_jpeg(xmp)) {
+                    settings.xmp = None;
+                    enc.warnings.push(JPEG_PACKET_TOO_LONG.into());
+                }
+            }
             let mut renderer = vectorcraft_render::Renderer::new();
+            // The objects whose blending with the art below the PSD layers don't keep, once each.
+            let (mut lost_blends, mut seen_blends) = (vec![], HashSet::new());
+            // The fonts of the type in the PSD files.
+            let mut psd_fonts = BTreeSet::new();
+            // An image map leaves out an object because of its URL.
+            let mut links_left_out = false;
+            let total = chosen.len() as u64;
+            // `ppi`, else `scale`, asking for more than the limit (`width` and `height` win over both).
+            let over_limit = match (size, o.ppi, o.scale) {
+                (None, Some(ppi), _) if ppi / 72.0 > 64.0 => Some(("ppi", ppi)),
+                (None, None, Some(scale)) if scale > 64.0 => Some(("scale", scale)),
+                _ => None,
+            };
+            // Every size is checked before the first artboard is drawn. The files before an image, and
+            // those the caller holds, take from the memory it may use.
+            let mut images = Vec::with_capacity(chosen.len());
+            let mut held = p.get(HELD_BYTES).and_then(Value::as_u64).unwrap_or(0);
             for b in chosen {
                 let region = doc.artboards.get(b).ok_or_else(|| bad(C, format!("no artboard {}", b + 1)))?.rect;
+                // `width` or `height`: each file gets the scale that makes its region that size.
+                let requested_scale = size.map(|size| size.scale_for(C, region)).transpose()?;
+                if let Some(scale) = requested_scale {
+                    settings.ppi = clamped_ppi(72.0 * scale);
+                }
+                let scale = settings.scale();
                 check_format_size(f, region.width() * scale, region.height() * scale)?;
-                vectorcraft_render::raster_size(region, scale).map_err(|e| bad(C, e))?;
-                enc.maps.extend(imagemap::build(doc, region, scale, map, enc.files.len()));
-                let bytes = renderer.export_region(doc, region, format, &settings).map_err(EngineError::Other)?;
+                let (width, height) = settings.pixel_size(region, format, held).map_err(|e| bad(C, e))?;
+                // Only grayscale TIFFs are checked against `held`: a byte a pixel.
+                held = held.saturating_add(u64::from(width) * u64::from(height));
+                images.push((b, region, requested_scale, settings.ppi, (width, height)));
+            }
+            for (done, (b, region, requested_scale, ppi, (width, height))) in images.into_iter().enumerate() {
+                vectorcraft_doc::cancel::check()?;
+                vectorcraft_doc::cancel::progress(done as u64, total, &format!("Rendering artboard {} of {total}", done + 1));
+                settings.ppi = ppi;
+                let scale = settings.scale();
+                if let Some(requested_scale) = requested_scale.filter(|scale| !(0.01..=64.0).contains(scale)) {
+                    let dimension = match size {
+                        Some(ScreenSize::Width(requested)) => Some(("width", requested, width, "wide")),
+                        Some(ScreenSize::Height(requested)) => Some(("height", requested, height, "high")),
+                        _ => None,
+                    };
+                    if let Some((axis, requested, written, direction)) = dimension
+                        && f64::from(written) != requested
+                    {
+                        let limit = if requested_scale > 64.0 { "more than 64" } else { "less than 0.01" };
+                        enc.add_setting_notes([format!(
+                            "{axis} {requested} px needs {limit} pixels per point: artboard {} was written {written} px {direction}",
+                            b + 1
+                        )]);
+                    }
+                }
+                if let Some((key, requested)) = over_limit {
+                    enc.add_setting_notes([format!(
+                        "{key} {requested} needs more than 64 pixels per point: artboard {} was written {width} × {height} px",
+                        b + 1
+                    )]);
+                }
+                let (image_map, left_out) = imagemap::build(doc, region, scale, map, enc.files.len());
+                enc.maps.extend(image_map);
+                links_left_out |= left_out;
+                let file = if format == RasterFormat::Psd {
+                    renderer.export_psd(doc, region, &settings).map(|(bytes, report)| (bytes, Some(report)))
+                } else {
+                    renderer.export_region(doc, region, format, &settings).map(|bytes| (bytes, None))
+                };
+                // A canceled export stops part way, or its render leaves art out.
+                vectorcraft_doc::cancel::check()?;
+                let (bytes, report) = file.map_err(EngineError::Other)?;
+                if let Some(report) = report {
+                    psd_fonts.extend(crate::cmd::fonts::psd_fonts(doc, region, &report.art));
+                    lost_blends.extend(report.lost.into_iter().filter(|l| seen_blends.insert(l.id)).map(|l| l.name));
+                }
                 // File Info as PNG text chunks.
                 let bytes = if matches!(format, RasterFormat::Png | RasterFormat::Png8) {
-                    vectorcraft_render::encode::png::with_text(bytes, &doc.metadata.png_text(&doc.title))
+                    vectorcraft_render::encode::png::with_text(bytes, &doc.metadata.png_text(doc.info_title()))
                 } else {
                     bytes
                 };
+                // PNG: say the colours are sRGB (what the renderer draws), unless `embedIcc` is false.
+                let bytes =
+                    if format == RasterFormat::Png && settings.jpeg.embed_icc { vectorcraft_render::encode::png::with_srgb(bytes) } else { bytes };
                 enc.files.push((Some(b), bytes));
             }
             if enc.files.is_empty() {
                 return Err(bad(C, "the document has no artboard"));
             }
-            if format == RasterFormat::WebP && o.lossless == Some(false) {
-                enc.warnings.push("lossy WebP isn't available yet: the file is lossless (exact, but larger)".into());
+            let regions: Vec<Rect> = enc.files.iter().filter_map(|(b, _)| b.and_then(|b| doc.artboards.get(b))).map(|a| a.rect).collect();
+            enc.warnings.extend(crate::cmd::fonts::export_overflow_warning(doc, &doc.layers, Some(&regions)));
+            if links_left_out {
+                enc.warnings.push(imagemap::LINKS_LEFT_OUT.into());
             }
+            if !lost_blends.is_empty() {
+                // On one line, whatever the names hold.
+                let names: Vec<String> = lost_blends
+                    .iter()
+                    .map(|n| {
+                        let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+                        let mut short: String = n.chars().take(MAX_NOTE_NAME).map(|c| if breaks(c) { ' ' } else { c }).collect();
+                        if n.chars().nth(MAX_NOTE_NAME).is_some() {
+                            short.push('…');
+                        }
+                        short
+                    })
+                    .collect();
+                let what = super::losses_summary(&names);
+                enc.warnings.push(format!("blend modes were lost in the PSD layers: art in {what} no longer blends with the layers below it"));
+            }
+            enc.warnings.extend(crate::cmd::fonts::substitution_warning_of(psd_fonts));
+            enc.areas = Some(regions);
             return Ok(enc);
         }
         _ => return Err(bad(C, format!("no encoder for {} yet", f.label))),

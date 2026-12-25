@@ -4,14 +4,15 @@
 //! here, colours are `#rrggbb` (or `rgba()` where CSS has no separate opacity), gradients take the
 //! stops SVG export writes, and numbers go through [`fmt_num`].
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
+use craft_geom::shapes::{self, CornerKind};
+use craft_geom::{Affine, PathData, Point, Rect};
 use serde::{Deserialize, Serialize};
-use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint};
+use vectorcraft_color::{BlendMode, Color, GradientGeom, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{AppearanceItem, CharStyle, Document, Justify, LineCap, LiveShape, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, TextKind};
 use vectorcraft_effects::RasterFx;
-use vectorcraft_geom::shapes::{self, CornerKind};
-use vectorcraft_geom::{Affine, PathData, Point, Rect};
+use vectorcraft_text::CssFaceGap;
 
 use crate::export::sanitize_id;
 use crate::fmt_num;
@@ -26,7 +27,7 @@ pub(crate) fn declarations<'a>(props: impl IntoIterator<Item = &'a (&'static str
 
 /// A CSS string.
 pub(crate) fn css_string(s: &str) -> String {
-    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    craft_svg::simple_css::quote_css_string(s, '"')
 }
 
 pub(crate) fn blend_css(b: BlendMode) -> &'static str {
@@ -50,6 +51,30 @@ pub(crate) fn blend_css(b: BlendMode) -> &'static str {
     }
 }
 
+/// `image-rendering` for an image whose pixels stay hard at any scale, each value for the viewers
+/// that know it, the last one a viewer supports winning: `optimizeSpeed` (SVG 1.1's own value,
+/// which resvg draws with nearest sampling), `pixelated` (CSS Images 3, which Chromium had before
+/// `crisp-edges`), then `crisp-edges`. `crisp-edges` last: at a scale that isn't a whole number, a
+/// viewer may smooth a `pixelated` image after scaling it up by a whole number, which adds partly
+/// covered pixels. The CSS values go in a style ([`hard_pixels_in_style`]). SVG Tiny 1.2 has
+/// `optimizeSpeed` alone.
+pub(crate) fn hard_pixels(tiny: bool) -> Props {
+    let mut p = vec![("image-rendering", "optimizeSpeed".to_string())];
+    if !tiny {
+        p.push(("image-rendering", "pixelated".to_string()));
+        p.push(("image-rendering", "crisp-edges".to_string()));
+    }
+    p
+}
+
+/// Whether `(k, v)` of `props` is one of [`hard_pixels`]' CSS values, which viewers ignore as an
+/// attribute: `crisp-edges`, and `pixelated` before it. A `pixelated` alone (the node's Pixelated
+/// setting) stays an attribute.
+pub(crate) fn hard_pixels_in_style(props: &[(&'static str, String)], (k, v): &(&'static str, String)) -> bool {
+    let hard = props.iter().any(|(k, v)| *k == "image-rendering" && v == "crisp-edges");
+    *k == "image-rendering" && (v == "crisp-edges" || (hard && v == "pixelated"))
+}
+
 /// An object's opacity, blend mode and isolation, and `display: none` when it is hidden (written
 /// only when hidden objects are kept).
 pub(crate) fn transparency(n: &Node) -> Props {
@@ -69,29 +94,129 @@ pub(crate) fn transparency(n: &Node) -> Props {
     p
 }
 
-/// The weight and italic of the face style `st` asks for: what embedded fonts' `@font-face`
-/// rules and the characters using them say, so each face is told apart (Semibold from Bold).
-pub(crate) fn font_descriptor(st: &CharStyle) -> (u16, bool) {
-    let fs = st.font_style.to_ascii_lowercase();
-    (vectorcraft_text::style_weight(&st.font_style).round().clamp(1.0, 1000.0) as u16, fs.contains("italic") || fs.contains("oblique"))
+/// How a character style's face is named: what embedded fonts' `@font-face` rules and the
+/// characters using them say, so each face is told apart (Semibold from Bold).
+pub(crate) struct FaceNames {
+    /// The weight of its style name, or its Variable Font `wght` setting.
+    pub(crate) weight: u16,
+    pub(crate) italic: bool,
+    /// The families to list, the first one first: the face's own names when the weight, slant and
+    /// width don't lead to it in its family ([`vectorcraft_text::FontDb::css_face`]), then the family.
+    pub(crate) families: Vec<String>,
+    /// The warning for a face that viewers can take another face of the family for.
+    pub(crate) warning: Option<String>,
+    /// Whether SVG records the family and style beside the families ([`crate::import::FACE`]). It
+    /// does when a face's own name is listed, which says neither once the face isn't installed, and
+    /// when only the family is listed and import would read another of its styles.
+    pub(crate) recorded: bool,
 }
 
-/// The font of character style `st`: family, size (the vertical scale; writers stretch the
-/// horizontal one), weight and style, lengths written by `len`. The weight is the style's number
-/// (600 for Semibold, 300 for Light), `bold` for 700 and left out for 400.
-pub(crate) fn font_props(st: &CharStyle, len: &dyn Fn(f64) -> String) -> Props {
+impl FaceNames {
+    /// The names of the face style `st` asks for.
+    pub(crate) fn of(st: &CharStyle) -> Self {
+        let style = st.font_style.to_ascii_lowercase();
+        let weight =
+            st.font_axes.get("wght").copied().filter(|w| w.is_finite()).unwrap_or_else(|| f64::from(vectorcraft_text::style_weight(&st.font_style)));
+        let weight = weight.round().clamp(1.0, 1000.0) as u16;
+        let face = vectorcraft_text::FontDb::global().css_face(st, weight, style.contains("italic") || style.contains("oblique"));
+        let mut families = face.names;
+        if !families.iter().any(|n| n.eq_ignore_ascii_case(&st.font_family)) {
+            families.push(st.font_family.clone());
+        }
+        let name = format!("{} {}", st.font_family, st.font_style);
+        let warning = face.gap.map(|gap| match gap {
+            CssFaceGap::Shared => {
+                format!("the font {name} has no name that tells it from another style of its family: viewers can draw its type in that style")
+            }
+            CssFaceGap::PostscriptOnly => {
+                format!("the font {name} is told from another style of its family only by its PostScript name: viewers that don't use that name can draw its type in that style")
+            }
+            CssFaceGap::NotInstalled => {
+                format!(
+                    "the font {name} isn't installed, so only its family, weight and slant are written: viewers can draw its type in another style"
+                )
+            }
+        });
+        let recorded = families.len() > 1 || face.style_unsaid;
+        Self { weight, italic: face.italic, families, warning, recorded }
+    }
+
+    /// The first family listed: the name an embedded copy of the face goes by.
+    pub(crate) fn first(&self) -> &str {
+        self.families.first().map_or("", String::as_str)
+    }
+}
+
+/// The width character style `st` asks for, in percent of the normal width: its Variable Font
+/// `wdth` setting (an axis in those units), which `font-stretch` writes; `None` without one.
+pub(crate) fn font_stretch(st: &CharStyle) -> Option<f64> {
+    st.font_axes.get("wdth").copied().filter(|w| w.is_finite() && *w > 0.0)
+}
+
+/// The generic family to list after `family`, with its leading comma, so a viewer without the font draws
+/// the kind of face it was (the font's class, as the font menu's filters know it) rather than its default
+/// serif. Nothing when `family` is a generic family itself. `own` is the installed font's name when
+/// `family` is another spelling of it, which a composite font of that name does not change.
+fn generic_fallback(family: &str, own: Option<&str>) -> &'static str {
+    const GENERIC: [&str; 5] = ["serif", "sans-serif", "monospace", "cursive", "fantasy"];
+    if GENERIC.iter().any(|g| family.trim().eq_ignore_ascii_case(g)) {
+        return "";
+    }
+    let db = vectorcraft_text::FontDb::global();
+    match own.map_or_else(|| db.family_traits(family), |own| db.installed_family_traits(own)).class {
+        vectorcraft_text::FontClass::Serif => ", serif",
+        vectorcraft_text::FontClass::Monospaced => ", monospace",
+        vectorcraft_text::FontClass::Script => ", cursive",
+        _ => ", sans-serif",
+    }
+}
+
+/// A family name in a `font-family` list. Only a plain identifier (no leading digit) can be written
+/// bare; anything else is quoted, with `\`, `'` and line breaks, which would otherwise end the
+/// string early, escaped. A name that CSS gives a meaning of its own (`initial`) is quoted too: bare,
+/// it would make the list invalid. So is a generic family's (`serif`) unless type asks for that
+/// generic family (`generic`), as a face's own name can read the same.
+fn family_css(family: &str, generic: bool) -> String {
+    const CSS_WIDE: [&str; 7] = ["inherit", "initial", "unset", "revert", "revert-layer", "revert-rule", "default"];
+    let reserved = CSS_WIDE.iter().any(|word| family.eq_ignore_ascii_case(word)) || (!generic && vectorcraft_text::is_generic_family(family));
+    let bare = !reserved
+        && family.chars().next().is_some_and(|c| !c.is_ascii_digit() && c != '-')
+        && family.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'));
+    if bare { family.to_string() } else { craft_svg::simple_css::quote_css_string(family, '\'') }
+}
+
+/// The font of character style `st`, whose face `face` names: families, size (the vertical scale;
+/// writers stretch the horizontal one), weight and style, and its Variable Font settings, lengths
+/// written by `len`. The weight is the style's number (600 for Semibold, 300 for Light) or the
+/// `wght` setting, `bold` for 700 and left out for 400. The settings are `font-variation-settings`
+/// (`"wght" 650`), and the `wdth` setting is `font-stretch` too ([`font_stretch`]).
+pub(crate) fn font_props(st: &CharStyle, face: &FaceNames, len: &dyn Fn(f64) -> String) -> Props {
     let mut p = Props::new();
-    let fam = if st.font_family.contains(|c: char| c.is_whitespace() || c == ',') { format!("'{}'", st.font_family) } else { st.font_family.clone() };
-    p.push(("font-family", fam));
+    let generic = vectorcraft_text::is_generic_family(&st.font_family);
+    let mut families: Vec<String> = face.families.iter().map(|f| family_css(f, generic)).collect();
+    // A viewer compares a family's name as written: another spelling of an installed font's name is
+    // followed by the font's own.
+    let own = vectorcraft_text::FontDb::global().respelled_family(&st.font_family);
+    if let Some(own) = own.as_deref().filter(|own| !face.families.iter().any(|f| f.eq_ignore_ascii_case(own))) {
+        families.push(family_css(own, generic));
+    }
+    p.push(("font-family", format!("{}{}", families.join(", "), generic_fallback(&st.font_family, own.as_deref()))));
     p.push(("font-size", len(st.size * st.v_scale / 100.0)));
-    let (weight, italic) = font_descriptor(st);
-    match weight {
+    match face.weight {
         400 => {}
         700 => p.push(("font-weight", "bold".into())),
         w => p.push(("font-weight", w.to_string())),
     }
-    if italic {
+    if face.italic {
         p.push(("font-style", "italic".into()));
+    }
+    if let Some(w) = font_stretch(st) {
+        p.push(("font-stretch", format!("{}%", fmt_num(w, 3))));
+    }
+    let axes: Vec<String> =
+        st.font_axes.iter().filter(|(_, v)| v.is_finite()).map(|(tag, v)| format!("{} {}", css_string(tag), fmt_num(*v, 3))).collect();
+    if !axes.is_empty() {
+        p.push(("font-variation-settings", axes.join(", ")));
     }
     p
 }
@@ -100,26 +225,44 @@ pub(crate) fn font_props(st: &CharStyle, len: &dyn Fn(f64) -> String) -> Props {
 /// written by `len`.
 pub(crate) fn type_props(st: &CharStyle, len: &dyn Fn(f64) -> String) -> Props {
     let mut p = Props::new();
-    // Tracking and manual kerning both add space after every character.
+    // Tracking and manual kerning both add space after every character, in thousandths of the em
+    // of the font size written (the vertical scale, see `font_props`). The canvas spaces them by
+    // the horizontal scale: a uniform scale is the same, and `textLength` stretches type scaled
+    // horizontally alone, glyphs and spacing together, from the one to the other.
     let spacing = st.tracking + st.kerning.unwrap_or(0.0);
     if spacing != 0.0 {
-        p.push(("letter-spacing", len(spacing / 1000.0 * st.size)));
+        p.push(("letter-spacing", len(spacing / 1000.0 * st.size * st.v_scale / 100.0)));
     }
-    if st.kerning.is_some() {
-        // Manual kerning replaces the font's pair kerning.
+    if st.kerning.is_some() || st.glyph_form.is_width() {
+        // Manual kerning replaces the font's pair kerning, and a monospaced width form turns it off.
         p.push(("font-kerning", "none".into()));
     }
     let mut v: Vec<String> = st
         .features
         .iter()
         .map(|t| match t.strip_prefix('-') {
-            Some(off) => format!("\"{off}\" 0"),
-            None => format!("\"{t}\" 1"),
+            Some(off) => (off, 0),
+            // `tag=N` picks the font's alternate N: CSS takes the number as the feature's value.
+            None => {
+                let on = t.strip_prefix('+').unwrap_or(t);
+                match on.split_once('=').map(|(tag, n)| (tag, n.parse::<u32>())) {
+                    Some((tag, Ok(n))) => (tag, n),
+                    _ => (on, 1),
+                }
+            }
         })
+        // A feature tag is four letters or digits: anything else could end the CSS string.
+        .filter(|(tag, _)| tag.len() == 4 && tag.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .map(|(tag, value)| format!("\"{tag}\" {value}"))
         .collect();
-    // Proportional Metrics: `palt` (SVG writes vertical type as outlines).
-    if st.proportional_metrics {
+    // Proportional Metrics: `palt` (SVG writes vertical type as outlines), not with a monospaced
+    // width form, which sets the characters on a fixed width.
+    if st.proportional_metrics && !st.glyph_form.is_width() {
         v.push("\"palt\" 1".into());
+    }
+    // The East Asian glyph form: its one feature.
+    if let Some(tag) = st.glyph_form.feature().and_then(|t| std::str::from_utf8(t).ok()) {
+        v.push(format!("\"{tag}\" 1"));
     }
     if !v.is_empty() {
         p.push(("font-feature-settings", v.join(", ")));
@@ -131,6 +274,14 @@ pub(crate) fn type_props(st: &CharStyle, len: &dyn Fn(f64) -> String) -> Props {
         _ => {}
     }
     p
+}
+
+/// The decimals, at least `least` and at most 12, for numbers that place a period of length
+/// `period` repeated out to `reach` (in the same units): each period then rounds by at most
+/// 10^-decimals, and over the `reach / period` periods that adds up to at most a hundredth of one.
+fn period_decimals(period: f64, reach: f64, least: u8) -> u8 {
+    let d = (100.0 * reach / (period * period)).log10().ceil();
+    if d.is_nan() || d == f64::INFINITY { 12 } else { d.clamp(f64::from(least), 12.0) as u8 }
 }
 
 /// A colour at `opacity`: `#rrggbb` when opaque, else `rgba()`.
@@ -174,13 +325,22 @@ impl CssUnits {
 
     /// `points` in these units (`0` without a unit).
     fn len(self, points: f64) -> String {
-        let per_point = match self {
+        self.len_to(points, 3)
+    }
+
+    /// One point in these units.
+    fn per_point(self) -> f64 {
+        match self {
             CssUnits::Px | CssUnits::Pt => 1.0,
             CssUnits::Mm => 25.4 / 72.0,
             CssUnits::Cm => 2.54 / 72.0,
             CssUnits::In => 1.0 / 72.0,
-        };
-        match fmt_num(points * per_point, 3) {
+        }
+    }
+
+    /// [`Self::len`] with `decimals` decimals.
+    fn len_to(self, points: f64, decimals: u8) -> String {
+        match fmt_num(points * self.per_point(), decimals) {
             zero if zero == "0" => zero,
             v => format!("{v}{}", self.name()),
         }
@@ -194,7 +354,7 @@ impl CssUnits {
 pub struct CssOptions {
     pub units: CssUnits,
     /// `position: absolute` with `left` and `top` from the top-left corner of the object's
-    /// artboard (the one its centre is on, else the first).
+    /// artboard (the one its centre is on, its edges included, else the first).
     pub position: bool,
     /// `width` and `height`.
     pub dimensions: bool,
@@ -222,8 +382,8 @@ pub struct CssRule {
     /// Why CSS can't describe the object exactly (other shapes, images, patterns, live effects…).
     pub unsupported: Option<&'static str>,
     /// With [`CssOptions::rasterize`], the file name of the PNG `background-image` refers to for
-    /// unsupported art: the writer of the CSS file writes the object's picture under it (its
-    /// visual bounds at 1 px per point, which `left`/`top`/`width`/`height` then describe).
+    /// unsupported art: the writer of the CSS file writes the object's picture under it at
+    /// 1 px per point. `left`/`top`/`width`/`height` describe the picture's bounds.
     pub image: Option<String>,
 }
 
@@ -266,7 +426,15 @@ impl CssSheet {
 /// paragraph's alignment; shadows and glows give `box-shadow` (`text-shadow`), a Gaussian blur
 /// `filter: blur()`. Other art is described as its box (see [`CssOptions::rasterize`]).
 pub fn css_rules(doc: &Document, ids: &[NodeId], opts: &CssOptions) -> CssSheet {
-    let mut w = Rules { doc, opts, sheet: CssSheet::default(), seen: HashSet::new(), names: HashSet::new() };
+    css_rules_with(doc, ids, opts, &|_| None)
+}
+
+/// As [`css_rules`], using `picture` for the pictures the caller writes for rasterized art: the
+/// bounds of the object's picture, and those of its art without brush art, whose center picks the
+/// artboard the rule is positioned from. An object it gives none for has its visual bounds, a symbol
+/// instance those of its symbol's art.
+pub fn css_rules_with(doc: &Document, ids: &[NodeId], opts: &CssOptions, picture: &dyn Fn(&Node) -> Option<(Rect, Rect)>) -> CssSheet {
+    let mut w = Rules { doc, opts, picture, sheet: CssSheet::default(), seen: HashSet::new(), names: HashSet::new(), next_suffix: HashMap::new() };
     for n in ids.iter().filter_map(|id| doc.node(*id)) {
         w.object(n);
     }
@@ -276,11 +444,14 @@ pub fn css_rules(doc: &Document, ids: &[NodeId], opts: &CssOptions) -> CssSheet 
 struct Rules<'a> {
     doc: &'a Document,
     opts: &'a CssOptions,
+    picture: &'a dyn Fn(&Node) -> Option<(Rect, Rect)>,
     sheet: CssSheet,
     /// Objects written (an object and a group holding it may both be asked for).
     seen: HashSet<NodeId>,
     /// Class names given, lower case.
     names: HashSet<String>,
+    /// The next suffix to try for each base class name, lower case.
+    next_suffix: HashMap<String, usize>,
 }
 
 /// The CSS of one object's art, and why it is approximate.
@@ -312,7 +483,8 @@ impl Rules<'_> {
         if !n.visible {
             return;
         }
-        let plain_group = n.name.is_none() && transparency(n).is_empty() && !n.appearance.effects.iter().any(|e| e.visible) && n.mask.is_none();
+        let plain_group =
+            n.name.is_none() && transparency(n).is_empty() && !n.appearance.effects.iter().any(|e| e.visible) && n.extras().mask.is_none();
         match &n.kind {
             NodeKind::Layer { template: true, .. } | NodeKind::Path { guide: true, .. } => {}
             NodeKind::Layer { children, clip: false, .. } => children.iter().for_each(|c| self.object(c)),
@@ -324,14 +496,18 @@ impl Rules<'_> {
     /// A class name for `name` (an object's, or its kind's), unique in the sheet.
     fn class_name(&mut self, name: &str) -> String {
         let base = sanitize_id(name).replace('.', "_");
-        let mut cand = base.clone();
-        for i in 2.. {
-            if self.names.insert(cand.to_lowercase()) {
-                break;
-            }
-            cand = format!("{base}-{i}");
+        if self.names.insert(base.to_lowercase()) {
+            return base;
         }
-        cand
+        // Each base goes on from the suffix it last gave: objects sharing a name take linear work.
+        let next = self.next_suffix.entry(base.to_lowercase()).or_insert(2);
+        loop {
+            let cand = format!("{base}-{next}");
+            *next += 1;
+            if self.names.insert(cand.to_lowercase()) {
+                return cand;
+            }
+        }
     }
 
     fn rule(&mut self, n: &Node) {
@@ -349,9 +525,15 @@ impl Rules<'_> {
         let class = self.class_name(&name);
         let art = self.art(n);
         let image = art.unsupported.filter(|_| self.opts.rasterize).map(|_| format!("{class}.png"));
-        // A picture covers what the object paints.
-        let bounds = if image.is_some() { n.visual_bounds() } else { n.geometric_bounds() };
-        let mut props = self.box_props(bounds);
+        // The rule's box matches the bounds of the picture the caller writes. Brush art can take that
+        // box's center to another artboard than the object's.
+        let own = |b: Rect| (b, b);
+        let boxes = if image.is_some() {
+            (self.picture)(n).or_else(|| n.visual_bounds_with(&self.doc.symbol_boxes()).map(own))
+        } else {
+            n.geometric_bounds().map(own)
+        };
+        let mut props = boxes.map(|(b, art)| self.box_props(b, art.center())).unwrap_or_default();
         match &image {
             Some(file) => {
                 props.push(("background-image", format!("url({file})")));
@@ -369,13 +551,12 @@ impl Rules<'_> {
         self.sheet.rules.push(CssRule { id: n.id, selector: format!(".{class}"), props, unsupported: art.unsupported, image });
     }
 
-    /// Position and dimensions of a box (as the options ask), from its artboard's top-left.
-    fn box_props(&self, b: Option<Rect>) -> Props {
+    /// Position and dimensions of a box (as the options ask), from the top-left of the artboard that
+    /// holds `center`, the center of the object's art.
+    fn box_props(&self, b: Rect, center: Point) -> Props {
         let mut p = Props::new();
-        let Some(b) = b else { return p };
         if self.opts.position {
-            let c = b.center();
-            let ab = self.doc.artboards.iter().find(|a| a.rect.contains(c)).or_else(|| self.doc.artboards.first());
+            let ab = self.doc.artboard_holding(center, false).and_then(|i| self.doc.artboards.get(i)).or_else(|| self.doc.artboards.first());
             let origin = ab.map_or(Point::ZERO, |a| Point::new(a.rect.x0, a.rect.y0));
             p.push(("position", "absolute".into()));
             p.push(("left", self.len(b.x0 - origin.x)));
@@ -394,7 +575,7 @@ impl Rules<'_> {
         let mut radius = None;
         let text = match &n.kind {
             NodeKind::Path { path, live, .. } => {
-                match corners(path, live.as_ref()) {
+                match corners(path, live.as_deref()) {
                     Some(Corners::Square) => {}
                     Some(Corners::Round(r)) => radius = Some(r.iter().map(|r| self.len(*r)).collect::<Vec<_>>().join(" ")),
                     Some(Corners::Ellipse) => radius = Some("50%".into()),
@@ -420,7 +601,7 @@ impl Rules<'_> {
         }
         art.props.extend(radius.map(|r| ("border-radius", r)));
         self.effects(n, text, &mut art);
-        if n.mask.as_ref().is_some_and(|m| !m.disabled) {
+        if n.extras().mask.as_ref().is_some_and(|m| !m.disabled) {
             art.unsupported("an opacity mask");
         }
         art
@@ -445,7 +626,7 @@ impl Rules<'_> {
                 Paint::Solid { color, .. } => art.props.push(("background-color", color_css(color, f.opacity))),
                 Paint::Gradient(g) => match self.gradient(g, bounds, f.opacity) {
                     Some(css) => art.props.push(("background-image", css)),
-                    None => art.unsupported("a freeform gradient"),
+                    None => art.unsupported(if g.gradient.kind == GradientKind::Contour { "a contour gradient" } else { "a freeform gradient" }),
                 },
                 Paint::Pattern { .. } => art.unsupported("a pattern"),
                 Paint::None => {}
@@ -458,8 +639,11 @@ impl Rules<'_> {
 
     /// A stroke as a border: weight, style (dashed; dotted for round dots) and colour.
     fn border(&mut self, s: &StrokeLayer, bounds: Rect, art: &mut Art) {
-        // Aligned strokes still draw as borders; arrowheads, profiles, brushes and fitted dashes don't.
-        if !vectorcraft_effects::stroke::is_plain(&StrokeLayer { align: StrokeAlign::Center, ..s.clone() }) {
+        // Aligned strokes still draw as borders, and evenly spaced round dots as `dotted`;
+        // arrowheads, profiles, brushes and fitted dashes don't.
+        let dots = s.dash.as_ref().is_some_and(|d| d.is_dashed() && s.cap == LineCap::Round && !d.align_corners && even_dots(&d.pattern));
+        let dash = if dots { None } else { s.dash.clone() };
+        if !vectorcraft_effects::stroke::is_plain(&StrokeLayer { align: StrokeAlign::Center, dash, ..s.clone() }) {
             art.unsupported("arrowheads, width profiles, brushes or dashes fitted to corners");
         }
         let style = match &s.dash {
@@ -472,23 +656,56 @@ impl Rules<'_> {
             Paint::Solid { color, .. } => art.props.push(("border", format!("{width} {style} {}", color_css(color, s.opacity)))),
             Paint::Gradient(g) => match self.gradient(g, s.paint_bounds(bounds), s.opacity) {
                 Some(css) => {
+                    // A border image takes the place of the border's style
+                    // (https://www.w3.org/TR/css-backgrounds-3/#border-images).
+                    if style != "solid" {
+                        art.unsupported("dashes or dots on a gradient border");
+                    }
                     art.props.push(("border", format!("{width} {style}")));
                     art.props.push(("border-image", format!("{css} 1")));
                 }
-                None => art.unsupported("a freeform gradient"),
+                None => art.unsupported(if g.gradient.kind == GradientKind::Contour { "a contour gradient" } else { "a freeform gradient" }),
             },
             Paint::Pattern { .. } => art.unsupported("a pattern"),
             Paint::None => {}
         }
     }
 
-    /// A linear or radial gradient over `b` at `opacity`, with the stops SVG export writes
-    /// (midpoints as stops of their own). `None` for freeform gradients.
+    /// A linear, radial, conic or diamond gradient over `b` at `opacity`, with the stops SVG export
+    /// writes (midpoints as stops of their own). `None` for freeform and contour gradients.
     fn gradient(&mut self, g: &GradientPaint, b: Rect, opacity: f32) -> Option<String> {
         let geom = g.resolve(b);
-        let stops = |pos: &dyn Fn(f32) -> f64| {
+        // A linear, radial or diamond gradient that repeats or reflects: a repeating gradient of
+        // one cycle (a run, or a run and its mirror) over that cycle's placement
+        // (https://www.w3.org/TR/css-images-3/#repeating-gradients). A conic one: its stops
+        // repeated around the turn.
+        let kind = g.gradient.kind;
+        let unrolled = g.gradient.unrolled();
+        let (gradient, geom, repeating) = match g.gradient.cycle() {
+            Some((cycle, runs)) if kind != GradientKind::Conic => {
+                // CSS radials start at their center: the cycle is scaled about it.
+                let centered = GradientGeom { focal: None, ..geom };
+                let cycle_geom = centered.period(kind, g.gradient.repeat_count()).levels_scaled(kind, f64::from(runs));
+                let geom = GradientGeom { focal: geom.focal, ..cycle_geom };
+                (std::borrow::Cow::Owned(cycle), geom, "repeating-")
+            }
+            _ => (unrolled, geom, ""),
+        };
+        // A repeating gradient's period is the span from its first stop to its last, repeated
+        // across the box (from 0% to `reach`%): its positions get at least four decimals, and more
+        // when the box holds so many periods that their rounding would add up to more than a
+        // hundredth of one ([`period_decimals`]).
+        let span = gradient.expanded().next().zip(gradient.expanded().last()).map(|(a, z)| (a.0, z.0));
+        let decimals = |pos: &dyn Fn(f32) -> f64, reach: f64| match span {
+            Some((a, z)) if !repeating.is_empty() => {
+                let (p0, p1) = (pos(a) * 100.0, pos(z) * 100.0);
+                period_decimals((p1 - p0).abs(), p0.abs().max((reach - p0).abs()), 4)
+            }
+            _ => 2,
+        };
+        let stops = |pos: &dyn Fn(f32) -> f64, decimals: u8| {
             let stops: Vec<String> =
-                g.gradient.expanded().map(|(t, c, o, _)| format!("{} {}%", color_css(&c, o * opacity), fmt_num(pos(t) * 100.0, 2))).collect();
+                gradient.expanded().map(|(t, c, o, _)| format!("{} {}%", color_css(&c, o * opacity), fmt_num(pos(t) * 100.0, decimals))).collect();
             stops.join(", ")
         };
         match g.gradient.kind {
@@ -500,44 +717,96 @@ impl Rules<'_> {
                 let (dir, angle) = if length > 1e-9 {
                     (v / length, v.x.atan2(-v.y).to_degrees().rem_euclid(360.0))
                 } else {
-                    (vectorcraft_geom::Vec2::new(1.0, 0.0), 90.0)
+                    (craft_geom::Vec2::new(1.0, 0.0), 90.0)
                 };
                 let line = (b.width() * dir.x).abs() + (b.height() * dir.y).abs();
                 let from = (geom.start - b.center()).dot(dir);
                 let pos = |t: f32| if line > 1e-9 { (from + t as f64 * length) / line + 0.5 } else { t as f64 };
-                Some(format!("linear-gradient({}deg, {})", fmt_num(angle, 2), stops(&pos)))
+                Some(format!("{repeating}linear-gradient({}deg, {})", fmt_num(angle, 2), stops(&pos, decimals(&pos, 100.0))))
             }
-            GradientKind::Radial => {
+            // CSS has no diamond gradient: the ellipse through the square's corners stands in.
+            GradientKind::Radial | GradientKind::Diamond => {
                 let r = (geom.end - geom.start).hypot();
-                if geom.focal.is_some() {
+                if g.gradient.kind == GradientKind::Diamond {
+                    self.warn("diamond gradients are written as radial gradients through their corners");
+                } else if geom.focal.is_some() {
                     self.warn("radial gradients start at their centre (an off-centre focal point is left out)");
                 }
+                // The positions are a share of the radius, and the box reaches out to its farthest
+                // corner. A repeating gradient's period scales with its radius, so the radius gets
+                // the decimals that keep the periods in place out to that corner too.
+                let units = self.opts.units;
+                let small = r * geom.aspect.abs().min(1.0);
+                let far = [(b.x0, b.y0), (b.x1, b.y0), (b.x0, b.y1), (b.x1, b.y1)]
+                    .into_iter()
+                    .map(|(x, y)| (Point::new(x, y) - geom.start).hypot())
+                    .fold(0.0, f64::max);
+                let reach = if small > 1e-12 { 100.0 * far / small } else { 0.0 };
+                let pos = |t: f32| t as f64;
+                let len = match span {
+                    Some((a, z)) if !repeating.is_empty() => {
+                        period_decimals(small * f64::from(z - a).abs() * units.per_point(), far * units.per_point(), 3)
+                    }
+                    _ => 3,
+                };
                 let shape = if (geom.aspect - 1.0).abs() < 1e-9 {
-                    format!("circle {}", self.len(r))
+                    format!("circle {}", units.len_to(r, len))
                 } else {
-                    format!("ellipse {} {}", self.len(r), self.len(r * geom.aspect))
+                    format!("ellipse {} {}", units.len_to(r, len), units.len_to(r * geom.aspect, len))
                 };
                 let at = format!("at {} {}", self.len(geom.start.x - b.x0), self.len(geom.start.y - b.y0));
-                Some(format!("radial-gradient({shape} {at}, {})", stops(&|t| t as f64)))
+                Some(format!("{repeating}radial-gradient({shape} {at}, {})", stops(&pos, decimals(&pos, reach))))
             }
-            GradientKind::Freeform => None,
+            GradientKind::Conic => {
+                // CSS sweeps clockwise from the `from` angle, 0deg straight up
+                // (https://www.w3.org/TR/css-images-4/#conic-gradients): the vector's direction is
+                // where the sweep starts. A mirrored sweep turns the other way, so its stops are
+                // written mirrored about the seam; CSS has no elliptical sweep.
+                let frame = geom.conic_frame();
+                let v = frame * Point::new(1.0, 0.0) - frame * Point::ORIGIN;
+                let from = v.x.atan2(-v.y).to_degrees().rem_euclid(360.0);
+                if (geom.aspect.abs() - 1.0).abs() > 1e-9 && geom.unit_frame().is_some() {
+                    self.warn("conic gradients are written circular (an elliptical sweep is left out)");
+                }
+                let mut stops: Vec<(f32, Color, f32)> = gradient.expanded().map(|(t, c, o, _)| (t, c, o)).collect();
+                if geom.is_mirrored() {
+                    stops.reverse();
+                    stops.iter_mut().for_each(|s| s.0 = 1.0 - s.0);
+                }
+                let stops: Vec<String> =
+                    stops.iter().map(|(t, c, o)| format!("{} {}%", color_css(c, o * opacity), fmt_num(f64::from(*t) * 100.0, 2))).collect();
+                let at = format!("at {} {}", self.len(geom.start.x - b.x0), self.len(geom.start.y - b.y0));
+                Some(format!("conic-gradient(from {}deg {at}, {})", fmt_num(from, 2), stops.join(", ")))
+            }
+            GradientKind::Freeform | GradientKind::Contour => None,
         }
     }
 
-    /// Type: its first character style's font, colour and spacing, its paragraph's alignment.
+    /// Type: its first character style's font, colour and spacing, its paragraph's alignment. The
+    /// font size is the em size the characters are drawn at
+    /// ([`vectorcraft_text::FontDb::font_heights_resolved`]).
     fn type_art(&mut self, n: &Node, t: &vectorcraft_doc::TextObject, art: &mut Art) {
+        let resolved = vectorcraft_text::FontDb::global().font_heights_resolved(t);
+        let t = &*resolved;
         if matches!(t.kind, TextKind::OnPath { .. }) {
             art.unsupported("type on a path");
         }
         if n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none()) {
             art.unsupported("fills or strokes on the type object");
         }
+        // Type that Shrink Text to Fit or Dynamic Text scales is written in the styles it draws in.
+        let fitted = vectorcraft_text::drawn(t);
+        let t = &*fitted;
         let st = t.first_style();
         if t.runs.iter().any(|r| r.style != st) {
             self.warn("type with several character styles is written in its first one");
         }
+        let face = FaceNames::of(&st);
+        if let Some(warning) = &face.warning {
+            self.warn(warning);
+        }
         let len = |v: f64| self.len(v);
-        art.props.extend(font_props(&st, &len));
+        art.props.extend(font_props(&st, &face, &len));
         match &st.fill {
             Paint::Solid { color, .. } => art.props.push(("color", color.to_hex())),
             Paint::None => art.props.push(("color", "transparent".into())),
@@ -569,7 +838,8 @@ impl Rules<'_> {
         }
     }
 
-    /// Shadows and glows as `box-shadow` (type: `text-shadow`), a Gaussian blur as `filter`.
+    /// Shadows and glows as `box-shadow` (type: `text-shadow`), a Gaussian blur as `filter`. A drop
+    /// shadow with Darkness is left out and the art marked unsupported.
     fn effects(&mut self, n: &Node, text: bool, art: &mut Art) {
         let fx = &n.appearance.effects;
         if fx.iter().any(|e| e.visible && !vectorcraft_effects::is_raster(&e.id)) {
@@ -577,8 +847,9 @@ impl Rules<'_> {
         }
         let mut shadows = vec![];
         let mut filter = None;
-        for f in vectorcraft_effects::raster_effects(fx) {
+        for f in vectorcraft_effects::raster_effects_of(fx, n.id.0) {
             match f {
+                RasterFx::DropShadow { darkness: Some(_), .. } => art.unsupported("drop shadows with Darkness"),
                 RasterFx::DropShadow { opacity, dx, dy, blur, color, .. } => {
                     shadows.push(format!("{} {} {} {}", self.len(dx), self.len(dy), self.len(blur), color_css(&color, opacity)))
                 }
@@ -586,9 +857,9 @@ impl Rules<'_> {
                 RasterFx::InnerGlow { opacity, blur, color, center: false, .. } if !text => {
                     shadows.push(format!("inset 0 0 {} {}", self.len(blur), color_css(&color, opacity)))
                 }
-                RasterFx::GaussianBlur { radius } => filter = Some(format!("blur({})", self.len(radius / 2.0))),
+                RasterFx::GaussianBlur { radius, .. } => filter = Some(format!("blur({})", self.len(radius / 2.0))),
                 RasterFx::InnerGlow { .. } | RasterFx::Feather { .. } => art.unsupported("inner glows or feathering"),
-                RasterFx::Pixel(_) => art.unsupported("pixel effects"),
+                RasterFx::Pixel(_) | RasterFx::Rasterize(_) => art.unsupported("pixel effects"),
             }
         }
         if !shadows.is_empty() {
@@ -607,7 +878,7 @@ enum Corners {
 }
 
 /// The corners of a path that is an upright rectangle (a live one keeps its radii) or a whole,
-/// upright live ellipse; `None` for other shapes.
+/// upright live ellipse of 4 anchors or more; `None` for other shapes.
 fn corners(path: &PathData, live: Option<&LiveShape>) -> Option<Corners> {
     let upright = |xf: &Affine| {
         let [_, b, c, _, _, _] = xf.as_coeffs();
@@ -616,12 +887,15 @@ fn corners(path: &PathData, live: Option<&LiveShape>) -> Option<Corners> {
     // Sizes and radii in document units.
     match live.map(LiveShape::folded).as_ref() {
         // CSS rounds corners only: an inverted round or chamfered corner has no border radius.
-        Some(LiveShape::Rectangle { w, h, radii, kinds, xf })
+        Some(LiveShape::Rectangle { w, h, radii, kinds, radii_relative, xf })
             if upright(xf) && radii.iter().zip(kinds).all(|(r, k)| *r <= 0.0 || *k == CornerKind::Round) =>
         {
-            // The radii as drawn, none past half the shorter side (CSS draws one further when its
-            // neighbours leave room).
-            let radii = radii.map(|r| shapes::fitted_corner_radius(*w, *h, r));
+            // The radii as drawn: no two neighbours' cuts add up to more than their side, so CSS
+            // draws them as they are.
+            let base = shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, *w, *h));
+            let resolved = vectorcraft_doc::corners::resolve_stored_radii(&base, radii, *radii_relative);
+            let stored = std::array::from_fn(|i| resolved.get(i).copied().unwrap_or(0.0));
+            let radii = shapes::fitted_corner_radii(*w, *h, stored);
             if radii.iter().all(|r| *r <= 0.0) {
                 Some(Corners::Square)
             } else if radii.iter().all(|r| (r - radii[0]).abs() < 1e-9) {
@@ -630,15 +904,28 @@ fn corners(path: &PathData, live: Option<&LiveShape>) -> Option<Corners> {
                 Some(Corners::Round(radii.to_vec()))
             }
         }
-        Some(LiveShape::Ellipse { pie, xf, .. }) if upright(xf) => {
+        // The curves of 2 or 3 anchors stray visibly from the ellipse a border radius draws.
+        Some(LiveShape::Ellipse { pie, xf, anchors: 4.., .. }) if upright(xf) => {
             let sweep = (pie.1 - pie.0).abs();
             (sweep < 1e-6 || (sweep - 360.0).abs() < 1e-6).then_some(Corners::Ellipse)
         }
         Some(
-            LiveShape::Rectangle { .. } | LiveShape::Ellipse { .. } | LiveShape::Polygon { .. } | LiveShape::Line { .. } | LiveShape::Path { .. },
+            LiveShape::Rectangle { .. }
+            | LiveShape::Ellipse { .. }
+            | LiveShape::Polygon { .. }
+            | LiveShape::Star { .. }
+            | LiveShape::Line { .. }
+            | LiveShape::Path { .. },
         ) => None,
         None => is_upright_rectangle(path).then_some(Corners::Square),
     }
+}
+
+/// Whether `pattern` (dash, gap, dash, gap…) draws evenly spaced dots: every dash has zero length
+/// and every gap is the same. An odd-length pattern repeats with dashes and gaps swapped, so its
+/// dashes can't all be zero unless the whole pattern is.
+fn even_dots(pattern: &[f64]) -> bool {
+    pattern.len().is_multiple_of(2) && pattern.chunks(2).all(|c| c.first() == Some(&0.0) && c.get(1) == pattern.get(1))
 }
 
 /// One closed subpath of four straight sides along the axes.
@@ -651,4 +938,121 @@ fn is_upright_rectangle(path: &PathData) -> bool {
         && sp.anchors.iter().all(|a| corner(a.p))
         && b.width() > 0.0
         && b.height() > 0.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn family(name: &str) -> String {
+        let st = CharStyle { font_family: name.into(), ..CharStyle::default() };
+        let p = font_props(&st, &FaceNames::of(&st), &|v| format!("{v}px"));
+        p.into_iter().find(|(k, _)| *k == "font-family").unwrap().1
+    }
+
+    #[test]
+    fn font_family_quoted_unless_plain_identifier() {
+        assert!(family("04b03").starts_with("'04b03'"), "{}", family("04b03"));
+        assert!(family("a;b").starts_with("'a;b'"));
+        assert!(family("a\"b").starts_with("'a\"b'"));
+        assert!(family("a(b").starts_with("'a(b'"));
+        assert!(family("Arial").starts_with("Arial,"));
+    }
+
+    /// A word CSS gives a meaning of its own is quoted as a font's name; type that asks for a
+    /// generic family names it bare.
+    #[test]
+    fn font_names_that_are_css_words_are_quoted() {
+        assert_eq!(family_css("serif", false), "'serif'");
+        assert_eq!(family_css("Revert-Layer", false), "'Revert-Layer'");
+        assert_eq!(family("monospace"), "monospace");
+        assert!(family("Initial").starts_with("'Initial',"), "{}", family("Initial"));
+    }
+
+    /// A viewer does not know an installed font by another spelling of its name: the font's own
+    /// name follows it, and the generic family is that font's, also when a composite font has the
+    /// name. A name that is the font's own, or no installed font's, is written alone.
+    #[test]
+    fn another_spelling_of_a_font_is_followed_by_its_own_name() {
+        assert_eq!(family("SourceSans3"), "SourceSans3, 'Source Sans 3', sans-serif");
+        assert_eq!(family("Inter-"), "Inter-, Inter, sans-serif");
+        let hides = vectorcraft_doc::CompositeFont::new("JetBrains Mono", "Inter", "Regular");
+        let lent = vectorcraft_text::FontDb::global().lend_composite_fonts(std::slice::from_ref(&hides));
+        assert_eq!(family("JetBrainsMono"), "JetBrainsMono, 'JetBrains Mono', monospace");
+        drop(lent);
+        assert_eq!(family("Source Sans 3"), "'Source Sans 3', sans-serif");
+        assert_eq!(family("NoSuchFamilyCss"), "NoSuchFamilyCss, sans-serif");
+    }
+
+    #[test]
+    fn class_names_sharing_a_base_take_the_next_free_suffix() {
+        let doc = Document::new(10.0, 10.0);
+        let opts = CssOptions::default();
+        let mut w = Rules {
+            doc: &doc,
+            opts: &opts,
+            picture: &|_| None,
+            sheet: CssSheet::default(),
+            seen: HashSet::new(),
+            names: HashSet::new(),
+            next_suffix: HashMap::new(),
+        };
+        assert_eq!(w.class_name("a-3"), "a-3");
+        let names: Vec<String> = (0..4).map(|_| w.class_name("A")).collect();
+        assert_eq!(names, ["A", "A-2", "A-4", "A-5"]);
+        // Many objects of one name: each suffix is tried once.
+        for _ in 0..20_000 {
+            w.class_name("b");
+        }
+        assert_eq!(w.next_suffix["b"], 20_001);
+    }
+
+    #[test]
+    fn line_breaks_and_tags_cannot_end_a_string() {
+        assert!(family("a\n} * {color:red").starts_with(r"'a\a } * {color:red'"), "{}", family("a\n} * {color:red"));
+        assert_eq!(css_string("w\r\"</style>"), r#""w\d \"\3c /style\3e ""#);
+        assert_eq!(css_string("wght"), "\"wght\"");
+    }
+
+    /// A monospaced width form sets the characters on a fixed width: Proportional Metrics' `palt`
+    /// is not written with it and the font's pair kerning is turned off, and with the other forms
+    /// `palt` is written and kerning stays.
+    #[test]
+    fn width_forms_leave_out_proportional_metrics() {
+        use vectorcraft_doc::GlyphForm;
+        let prop = |form, key: &str| {
+            let st = CharStyle { proportional_metrics: true, glyph_form: form, ..CharStyle::default() };
+            type_props(&st, &|v| format!("{v}px")).into_iter().find(|(k, _)| *k == key).map(|(_, v)| v)
+        };
+        assert_eq!(prop(GlyphForm::Default, "font-feature-settings").as_deref(), Some("\"palt\" 1"));
+        assert_eq!(prop(GlyphForm::Jis78, "font-feature-settings").as_deref(), Some("\"palt\" 1, \"jp78\" 1"));
+        assert_eq!(prop(GlyphForm::Jis78, "font-kerning"), None);
+        for form in [GlyphForm::FullWidth, GlyphForm::HalfWidth, GlyphForm::ThirdWidth, GlyphForm::QuarterWidth] {
+            let tag = std::str::from_utf8(form.feature().unwrap()).unwrap();
+            assert_eq!(prop(form, "font-feature-settings"), Some(format!("\"{tag}\" 1")), "{form:?}");
+            assert_eq!(prop(form, "font-kerning").as_deref(), Some("none"), "{form:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn css_contour_fills_and_borders_report_their_own_unsupported_reason() {
+    use vectorcraft_color::{Gradient, GradientPaint, GradientStop};
+    use vectorcraft_doc::Appearance;
+
+    for (kind, expected) in
+        [(GradientKind::Contour, Some("a contour gradient")), (GradientKind::Freeform, Some("a freeform gradient")), (GradientKind::Linear, None)]
+    {
+        for stroke in [false, true] {
+            let mut d = Document::new(100.0, 100.0);
+            let gradient = Gradient::new(kind, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]);
+            let paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+            let appearance = if stroke { Appearance::basic(Paint::None, paint, 4.0) } else { Appearance::basic(paint, Paint::None, 0.0) };
+            let id = d.alloc_id();
+            let art = Node::path(id, craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 40.0, 40.0)), appearance);
+            d.insert(d.default_layer(), 0, art).unwrap();
+            assert_eq!(css_rules(&d, &[id], &CssOptions::default()).rules[0].unsupported, expected);
+        }
+    }
 }

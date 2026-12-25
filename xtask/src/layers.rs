@@ -62,6 +62,16 @@ pub const TABLE: &[(&str, Class)] = &[
     ("metafile", Class::Layer(3)),
     ("plugins", Class::Layer(2)),
     ("affinity", Class::Standalone),
+    ("freehand", Class::Standalone),
+    ("scriptcheck", Class::Standalone),
+    ("js", Class::Standalone),
+    ("apischema", Class::Standalone),
+    ("plugin-worker", Class::Exempt),
+    ("thumbnail-handler", Class::Exempt),
+    ("ql", Class::Exempt),
+    ("cut", Class::Layer(3)),
+    ("quicklook", Class::Layer(4)),
+    ("overlay-gpu", Class::Layer(6)),
 ];
 
 /// Explicit orderings *within* a layer (earlier may be used by later).
@@ -75,11 +85,18 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["pathops", "trace"],
     &["text", "effects"],
     &["render", "eps"],
+    // SVG import sizes its element limit from the installed memory the renderer reads (#10165).
+    &["render", "svg"],
     &["metafile", "eps"],
     // Non-native art in Illustrator editing data is a PDF, drawn by the PDF importer.
     &["pdf", "eps"],
     &["plugins", "effects"],
     &["three-d", "effects"],
+    // Inflate cuts its surface's grid cells to the shape with Pathfinder's booleans.
+    &["pathops", "three-d"],
+    // Outline Object on an image's fill or stroke follows the outline Image Trace makes of its
+    // opaque area.
+    &["trace", "effects"],
 ];
 
 fn intra_layer_allowed(from: &str, to: &str) -> bool {
@@ -92,7 +109,7 @@ fn intra_layer_allowed(from: &str, to: &str) -> bool {
 
 /// External crates that constitute a UI toolkit / windowing dependency.
 /// Entries ending in `*` are prefixes.
-pub const UI_CRATES: &[&str] = &["egui", "eframe", "winit", "egui_kittest", "rfd", "bevy*"];
+pub const UI_CRATES: &[&str] = &["egui", "eframe", "winit", "egui_kittest", "craft-ui", "craft-keymap", "rfd", "bevy*"];
 
 /// First layer allowed to use UI crates.
 pub const UI_MIN_LAYER: u8 = 6;
@@ -305,11 +322,12 @@ mod tests {
 
     #[test]
     fn ui_crates_below_l6_flagged() {
-        for dep in ["egui", "eframe", "winit", "egui_kittest", "rfd", "bevy_ecs", "bevy"] {
+        for dep in ["egui", "eframe", "winit", "egui_kittest", "craft-ui", "rfd", "bevy_ecs", "bevy"] {
             let v = check(&[c("vectorcraft-engine", &[(dep, Normal, false)])]);
             assert!(matches!(v[..], [Violation::UiBelowL6 { layer: 5, .. }]), "{dep}");
         }
         assert!(check(&[c("vectorcraft-engine", &[("egui_extras_not", Normal, false)])]).is_empty());
+        assert!(check(&[c("vectorcraft-ui-egui", &[("craft-ui", Normal, false)])]).is_empty());
         assert!(check(&[c("vectorcraft-mcp", &[("winit", Normal, false)])]).is_empty());
     }
 

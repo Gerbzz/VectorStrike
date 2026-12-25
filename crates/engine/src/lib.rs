@@ -5,831 +5,264 @@
 //! server all go through [`Session::execute`]. Tools (pointer gestures) are hosted here too and
 //! reduce to commands, so every gesture is journaled and replayable.
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 pub mod cmd;
+pub mod concept_vector;
 pub mod file_access;
+mod font_audit;
+pub mod font_collection;
+mod font_components;
+mod font_design;
+pub mod font_export;
+mod font_feature_io;
+mod font_formats;
+mod font_gradients;
+mod font_import;
+pub use font_import::{FontOutlineBrowse, FontOutlineCoverage};
+#[cfg(not(target_arch = "wasm32"))]
+pub mod font_install;
+mod font_metadata;
+mod font_opentype;
+pub mod font_sample;
+mod font_spacing;
+pub mod font_specimen;
 pub mod guard;
 pub mod inspect;
+pub mod journal;
 pub mod link_watch;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod packs;
+pub mod plugin_events;
+pub mod schemas;
 pub mod steps;
+pub mod store;
+pub mod swatch_state;
 mod tooling;
 pub mod units;
 
 use std::sync::Arc;
 
+use craft_geom::Affine;
 use serde_json::Value;
 use vectorcraft_color::{Color, GradientPaint, Paint};
 use vectorcraft_doc::{Document, NodeId, NodeKind, Selection};
-use vectorcraft_geom::Affine;
 use vectorcraft_tools::{PaintDefaults, Tool};
 
-pub use cmd::EyedropperOptions;
-pub use cmd::clipboard::Clipboard;
-pub use cmd::distortcmds::perspective_click;
+pub use cmd::clipboard::{Clipboard, SourceLayer};
+pub use cmd::create::{constrain_click, ease_arc_ends};
+pub use cmd::distortcmds::{perspective_click, width_point_pair};
+pub use cmd::flare::flare_settings;
+pub use cmd::gradient::{GradientEditPaints, GradientSelections, StopOwner};
+pub use cmd::graph::{GraphTypeSubject, calculated_axes as graph_calculated_axes, graph_type_subject, has_graph_selection};
+pub use cmd::params::{check_keys, check_params};
+pub use cmd::pathops::{
+    HAIRLINE_SLIVER_WIDTH, HAIRLINE_SLIVER_WIDTH_RANGE, LOBE_FALLBACK_WARNING, TRIM_PARAM_COMMANDS, auto_simplify_level, can_outline_stroke,
+};
 pub use cmd::rasterfx::{export_pdf, flatten_raster_effects};
+pub use cmd::select::{path_fingerprint, storable_selection, stored_path_params, stored_path_step};
+pub use cmd::textwrap::TEXT_WRAP_OFFSET_RANGE;
+pub use cmd::typecmd::can_create_outlines;
 pub use cmd::{CommandInfo, CommandSpec, command_specs, find_command};
-pub use tooling::{UiRequest, ViewInfo};
+pub use cmd::{EyedropperOptions, PathfinderOptions};
+pub use craft_pathops::{SIMPLIFY_LEVEL, SMOOTH_AUTO_LEVEL, simplify_level_tolerance};
+pub use journal::Journal;
+pub use tooling::{ScreenSample, ShownDocument, TEXT_EDIT_OUTSIDE_ONE_FRAME, UiRequest, ViewInfo};
+/// DWG drawings are converted in a child process: a program calls `dwg::serve_if_asked` first in
+/// `main` and `dwg::use_own_worker` at startup.
+pub use vectorcraft_cad::dwg;
 pub use vectorcraft_doc as doc;
+pub use vectorcraft_doc::cancel;
+pub use vectorcraft_text::{font_folder_warning_count, font_folder_warnings};
 pub use vectorcraft_tools as tools;
 
-#[derive(Debug, thiserror::Error)]
-pub enum EngineError {
-    #[error("unknown command `{0}`")]
-    UnknownCommand(String),
-    #[error("command `{0}` is not available right now: {1}")]
-    Disabled(String, String),
-    #[error("invalid parameters for `{cmd}`: {msg}")]
-    BadParams { cmd: String, msg: String },
-    #[error("no active document")]
-    NoDocument,
-    #[error("no such object {0}")]
-    NoNode(NodeId),
-    #[error("{0}")]
-    Other(String),
-    /// A bug: the command panicked. The document was rolled back to its state before the command.
-    #[error("internal error in `{cmd}`: {msg} (the document was left as it was before; please report this bug)")]
-    Internal { cmd: String, msg: String },
-}
-
-impl From<vectorcraft_doc::DocError> for EngineError {
-    fn from(e: vectorcraft_doc::DocError) -> Self {
-        EngineError::Other(e.to_string())
-    }
-}
-
-pub type Result<T> = std::result::Result<T, EngineError>;
-
-/// One undo step.
-#[derive(Clone, Debug)]
-pub struct HistoryEntry {
-    pub label: String,
-    pub doc: Arc<Document>,
-    pub selection: Selection,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct History {
-    pub undo: Vec<HistoryEntry>,
-    pub redo: Vec<HistoryEntry>,
-    /// Maximum undo depth (Illustrator has no hard limit; snapshots are cheap here).
-    pub limit: usize,
-}
-
-/// An in-progress drag: the snapshot the previews are applied to.
-#[derive(Clone, Debug)]
-pub struct Interaction {
-    pub label: String,
-    pub doc: Arc<Document>,
-    pub selection: Selection,
-    pub preview: Option<(String, Value)>,
-    /// Per-document state restored on cancel (current layer, highlighted Layers panel rows,
-    /// isolation).
-    pub active_layer: Option<NodeId>,
-    pub layer_rows: Vec<NodeId>,
-    pub variables_highlight: Option<String>,
-    pub isolation: Option<NodeId>,
-    /// The perspective transform the previews make (`perspective.transform` params): Transform
-    /// Again repeats it once the drag is committed.
-    pub perspective_again: Option<Value>,
-}
-
-/// An open undo group ([`Session::begin_undo_group`]): the edits made in it are one undo step.
-#[derive(Clone, Debug)]
-pub struct UndoGroup {
-    /// The document before the group's first edit, as the undo step that edit recorded keeps it.
-    first: Option<Arc<Document>>,
-    /// The journal's length when the group began: a cancelled group drops the entries after it.
-    journal: usize,
-}
-
-/// Per-document editing state.
-#[derive(Clone, Debug)]
-pub struct DocState {
-    pub doc: Arc<Document>,
-    pub selection: Selection,
-    pub history: History,
-    pub path: Option<String>,
-    /// SHA-256 of the exact bytes last opened or saved at `path`; detects another writer.
-    pub file_fingerprint: Option<[u8; 32]>,
-    /// Increments on every change (also selection and view-only changes); UIs re-render when it
-    /// moves. Not a dirty flag: see [`DocState::is_dirty`].
-    pub revision: u64,
-    /// The document as last saved (or opened). Structural sharing makes "unchanged" a pointer
-    /// comparison, and undoing back to the saved state counts as clean.
-    saved_doc: Arc<Document>,
-    /// The layer new art goes into (the "current layer" in the Layers panel).
-    pub active_layer: Option<NodeId>,
-    /// The rows highlighted in the Layers panel (layers, sublayers, groups or objects, in the order
-    /// they were clicked): what the panel's Duplicate, Delete, Merge, Options… and similar act on.
-    /// Panel state, not art selection: not saved, not undoable (`layer.setCurrent`,
-    /// `layer.highlight`).
-    pub layer_rows: Vec<NodeId>,
-    /// The variable highlighted in the Variables panel: what its Delete, Options… and Select
-    /// Bound Object act on. Panel state, not art selection: not saved, not undoable
-    /// (`variable.highlight`). A name, so renaming a variable moves the highlight with it.
-    pub variables_highlight: Option<String>,
-    /// Isolation mode container.
-    pub isolation: Option<NodeId>,
-    pub interaction: Option<Interaction>,
-    /// Edits made while this is open are one undo step (a scrubbed numeric field).
-    pub undo_group: Option<UndoGroup>,
-    /// For Object → Transform → Transform Again (⌘D).
-    pub last_transform: Option<(Affine, bool)>,
-    /// What Select → Reselect repeats: the last selection command, its params and the objects
-    /// selected when it ran (a Same command's reference objects).
-    pub last_selection_cmd: Option<(String, Value, Vec<NodeId>)>,
-    /// Process-unique id of this open document (tab indices shift when tabs close).
-    pub uid: u64,
-    /// View Opacity Mask (Alt-click the mask thumbnail): the masked object whose mask the canvas
-    /// shows alone, in greyscale, while that mask is edited (see [`DocState::shown_mask`]).
-    pub mask_view: Option<NodeId>,
-    /// View → Show Transparency Grid, per document (view state: not saved, not undoable).
-    pub transparency_grid: bool,
-    /// The format Save writes ([`cmd::fileio::SAVE_FORMATS`]): the one the document was opened
-    /// from or last saved as.
-    pub format: &'static str,
-    /// That format's options as last saved (SVG options for SVG, the Save PDF settings for PDF;
-    /// empty for native files): Save reuses them and `file.formatOptions` reads them back.
-    pub save_options: serde_json::Map<String, Value>,
-    /// Opened from an older native file (former name or format version): the title says
-    /// "[Converted]" and Save asks for a new name instead of overwriting it.
-    pub converted: bool,
-    /// The view saved into native files (`Document::last_view`); the UI keeps it current before a
-    /// save and restores it when the document opens.
-    pub view: Option<vectorcraft_doc::SavedView>,
-    /// Restored by Data Recovery: the title says "[Recovered]" and Save asks where to save it
-    /// (suggesting `path`, the file it was copied from) instead of overwriting that file.
-    pub recovered: bool,
-    /// The document's Data Recovery copy, once one was written ([`cmd::recovery`]).
-    pub recovery: Option<cmd::recovery::RecoveryCopy>,
-    /// View → Show Print Tiling, per document (view state: not saved, not undoable).
-    pub print_tiling: bool,
-    /// The rows open in the Layers panel (view state: not undoable; native files keep it).
-    pub layers_open: OpenRows,
-    /// The file this document was read from, and what reading it left out (hidden text, art or
-    /// layers it could not read): writing the document over that file would lose those for good,
-    /// so an export or save to it asks first ([`cmd::fileio::check_not_lossy_overwrite`]). Not saved.
-    pub imported_from: Option<String>,
-    pub import_losses: Vec<String>,
-    /// Transform Again after a perspective move or scale (Perspective Selection tool): the
-    /// `perspective.transform` params it repeats. `None` once an ordinary transform follows.
-    pub last_perspective: Option<Value>,
-}
-
-static NEXT_DOC_UID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
-/// The rows open in the Layers panel: the layers, sublayers and groups that show what they hold.
-/// A document opens with the ones it was saved with ([`Document::layers_open`]), else with only
-/// its top-level layers open.
-#[derive(Clone, Debug, Default)]
-pub struct OpenRows {
-    ids: std::collections::HashSet<NodeId>,
-    /// Counts the changes, so views can keep what they work out from the open rows.
-    generation: u64,
-}
-
-impl OpenRows {
-    /// The rows `saved` in a file, else `doc`'s top-level layers.
-    fn new(doc: &Document, saved: Option<Vec<NodeId>>) -> Self {
-        let ids = match saved {
-            Some(ids) => ids.into_iter().collect(),
-            None => doc.layers.iter().map(|l| l.id).collect(),
-        };
-        Self { ids, generation: 0 }
-    }
-    pub fn contains(&self, id: NodeId) -> bool {
-        self.ids.contains(&id)
-    }
-    /// Open or close row `id`.
-    pub fn set(&mut self, id: NodeId, open: bool) {
-        let changed = if open { self.ids.insert(id) } else { self.ids.remove(&id) };
-        self.generation += u64::from(changed);
-    }
-    /// Changes so far: the same number means the same open rows.
-    pub fn generation(&self) -> u64 {
-        self.generation
-    }
-    /// What a native file keeps of the open rows: those of `doc` that hold others, in id order;
-    /// `None` when they are the default (only the top-level layers).
-    pub fn saved(&self, doc: &Document) -> Option<Vec<NodeId>> {
-        let mut ids = vec![];
-        doc.walk(|n| {
-            if n.children().is_some() && self.ids.contains(&n.id) {
-                ids.push(n.id);
-            }
-        });
-        ids.sort_unstable();
-        let mut layers: Vec<NodeId> = doc.layers.iter().map(|l| l.id).collect();
-        layers.sort_unstable();
-        (ids != layers).then_some(ids)
-    }
-}
-
-impl DocState {
-    pub fn new(mut doc: Document, path: Option<String>) -> Self {
-        let active_layer = doc.default_layer();
-        // The saved view and open Layers rows live here while the document is open (saves write
-        // them back).
-        let view = doc.last_view.take();
-        let saved_open = doc.layers_open.take();
-        let layers_open = OpenRows::new(&doc, saved_open);
-        let doc = Arc::new(doc);
-        Self {
-            saved_doc: doc.clone(),
-            doc,
-            selection: Selection::default(),
-            history: History { limit: 500, ..Default::default() },
-            path,
-            file_fingerprint: None,
-            revision: 1,
-            active_layer,
-            layer_rows: vec![],
-            variables_highlight: None,
-            isolation: None,
-            interaction: None,
-            undo_group: None,
-            last_transform: None,
-            last_selection_cmd: None,
-            uid: NEXT_DOC_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            mask_view: None,
-            transparency_grid: false,
-            format: "vectorstrike",
-            save_options: Default::default(),
-            converted: false,
-            view,
-            recovered: false,
-            recovery: None,
-            print_tiling: false,
-            layers_open,
-            imported_from: None,
-            import_losses: vec![],
-            last_perspective: None,
-        }
-    }
-    /// Unsaved changes: the document differs from the saved one (selection changes don't count).
-    pub fn is_dirty(&self) -> bool {
-        !Arc::ptr_eq(&self.doc, &self.saved_doc)
-    }
-    /// Record the current document as saved.
-    pub fn mark_saved(&mut self) {
-        self.saved_doc = self.doc.clone();
-    }
-    /// Record `snapshot` (the document as a background save took it) as saved: edits made since
-    /// keep the document modified.
-    pub fn mark_saved_as(&mut self, snapshot: &Arc<Document>) {
-        self.saved_doc = snapshot.clone();
-    }
-    /// Keep what interaction `it` (taken from this document) changed, as one undo step.
-    pub(crate) fn keep_interaction(&mut self, it: Interaction) {
-        if !Arc::ptr_eq(&it.doc, &self.doc) {
-            self.push_undo(HistoryEntry { label: it.label, doc: it.doc, selection: it.selection });
-            self.revision += 1;
-        }
-    }
-    /// Record undo step `e` (the document before an edit). In an undo group only the group's first
-    /// edit records one: the edits after it extend that step.
-    fn push_undo(&mut self, e: HistoryEntry) {
-        if let Some(g) = &mut self.undo_group {
-            let recorded = |first: &Arc<Document>| self.history.undo.last().is_some_and(|l| Arc::ptr_eq(&l.doc, first));
-            if g.first.as_ref().is_some_and(recorded) {
-                return;
-            }
-            g.first = Some(e.doc.clone());
-        }
-        self.history.undo.push(e);
-        if self.history.undo.len() > self.history.limit {
-            self.history.undo.remove(0);
-        }
-        self.history.redo.clear();
-    }
-    /// End the interaction in progress, undoing what it changed.
-    pub(crate) fn undo_interaction(&mut self) {
-        if let Some(it) = self.interaction.take() {
-            self.doc = it.doc;
-            self.selection = it.selection;
-            self.active_layer = it.active_layer;
-            self.layer_rows = it.layer_rows;
-            self.variables_highlight = it.variables_highlight;
-            self.isolation = it.isolation;
-            self.revision += 1;
-        }
-    }
-    /// Count the document as modified, as if never saved (a document restored by Data Recovery).
-    pub fn mark_unsaved(&mut self) {
-        self.saved_doc = Arc::new(Document::new(1.0, 1.0));
-    }
-    pub fn title(&self) -> String {
-        let name = self
-            .path
-            .as_deref()
-            .and_then(|p| std::path::Path::new(p).file_name())
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| self.doc.title.clone());
-        if self.converted {
-            format!("{} [Converted]", cmd::fileio::file_stem(&name))
-        } else if self.recovered {
-            format!("{} [Recovered]", cmd::fileio::file_stem(&name))
-        } else {
-            name
-        }
-    }
-    /// Where new art is inserted: the isolation container, else the active layer.
-    /// The current layer, if the remembered id still names a layer (ids are reused after undo).
-    pub fn current_layer(&self) -> Option<NodeId> {
-        self.active_layer.filter(|l| self.doc.node(*l).is_some_and(|n| n.is_layer()))
-    }
-    pub fn insertion_parent(&self) -> Option<NodeId> {
-        // Ids are reused after undo (the id counter is part of the document), so a remembered
-        // layer or isolated group must still be one: a pasted group must never land in a path.
-        if let Some(i) = self.isolation
-            && self.doc.node(i).is_some_and(|n| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }))
-        {
-            return Some(i);
-        }
-        // A sublayer takes new art only while it and the layers around it are shown and unlocked.
-        self.active_layer.filter(|l| self.doc.node(*l).is_some_and(|n| n.is_layer()) && self.doc.is_editable(*l)).or_else(|| self.doc.default_layer())
-    }
-    /// [`Self::insertion_parent`] for new art, which a locked or hidden layer never takes: an error
-    /// when no layer is shown and unlocked, so the art is refused rather than hidden or locked away.
-    pub fn target_parent(&self) -> Result<Option<NodeId>> {
-        match self.insertion_parent() {
-            Some(p) if !self.doc.is_editable(p) => Err(EngineError::Other("the target layer is locked or hidden".into())),
-            parent => Ok(parent),
-        }
-    }
-    /// The highlighted Layers panel rows that still exist (ids are reused after undo, so a
-    /// remembered row must still be in the document).
-    pub fn highlighted_rows(&self) -> Vec<NodeId> {
-        self.layer_rows.iter().copied().filter(|id| self.doc.node(*id).is_some()).collect()
-    }
-    /// The object whose opacity mask View Opacity Mask shows ([`DocState::mask_view`]): only while
-    /// its mask is being edited, so leaving editing by any route (undo, deleting the object) ends it.
-    pub fn shown_mask(&self) -> Option<NodeId> {
-        self.mask_view.filter(|id| self.doc.mask_edit.is_some_and(|m| m.object == *id))
-    }
-}
-
 /// Coordinates beyond this (points) are rejected: ~1,400 m, far past Illustrator's large canvas.
-pub const MAX_COORD: f64 = 4.0e6;
+pub use vectorcraft_doc::MAX_COORD;
+const _: () = assert!(vectorcraft_doc::MAX_DEPTH == 32, "TOO_DEEP (and its catalog rows) names the cap");
 
-/// `(command, param)` pairs the journal records only so a replay reproduces the original run
-/// (dates from the clock: `cmd::clock_date`); an action leaves them out
-/// ([`Session::journal_for_action`]).
-const REPLAY_ONLY: [(&str, &str); 3] = [("file.new", "created"), ("document.save", "modified"), ("file.saveAs", "modified")];
-
-/// `p`, the params of command `id`, without its [`REPLAY_ONLY`] values (a batch: its steps').
-fn strip_replay_only(id: &str, p: &mut Value) {
-    let strip = |id: &str, p: &mut Value| {
-        if let Value::Object(m) = p {
-            m.retain(|k, _| !REPLAY_ONLY.iter().any(|&(c, key)| c == id && key == k));
-        }
-    };
-    strip(id, p);
-    // Batches don't nest: one level of steps.
-    if id == "command.batch"
-        && let Some(Value::Array(steps)) = p.get_mut("commands")
-    {
-        for step in steps {
-            let id = step.get("command").and_then(Value::as_str).unwrap_or_default().to_string();
-            if let Some(p) = step.get_mut("params") {
-                strip(&id, p);
-            }
-        }
-    }
+pub struct ArtboardDeletionGuard {
+    pub document: (u64, u64),
+    pub artboard: u32,
+    pub message: String,
 }
 
-/// Cheap sanity check after an edit: artboards and the objects just touched (the selection) must
-/// have finite, in-range geometry, so saved files always reload and renderers never see NaN/∞.
-fn doc_sane(d: &Document, sel: &Selection) -> bool {
-    let ok = |r: vectorcraft_geom::Rect| [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite() && v.abs() <= MAX_COORD);
-    d.artboards.iter().all(|a| ok(a.rect))
-        && d.guides.iter().all(|g| g.pos.is_finite() && g.pos.abs() <= MAX_COORD)
-        && sel.objects.iter().all(|id| d.node(*id).and_then(|n| n.geometric_bounds()).is_none_or(ok))
+/// The maximum retained compatibility renames.
+pub(crate) const MAX_SWATCH_RENAMES: usize = 64;
+/// The maximum retained identity notifications between frontend drains.
+pub(crate) const MAX_SWATCH_NOTIFICATIONS: usize = 4096;
+
+pub(crate) enum BatchStepGroups {
+    /// `history_move` is the document whose undo group the step moved through older steps in
+    /// ([`UndoGroup::history_moves`]).
+    Command {
+        documents: Vec<u64>,
+        switched: Option<usize>,
+        history_move: Option<u64>,
+    },
+    Selection(Option<u64>),
 }
 
-/// Where new art goes (Illustrator's drawing modes, Shift+D cycles).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum DrawMode {
-    #[default]
-    Normal,
-    Behind,
-    Inside,
-}
-
-/// Application preferences (Edit → Preferences). Every field is reachable through `prefs.get` /
-/// `prefs.set {key, value}` (camelCase keys, validated against [`cmd::prefscmds::PREF_SPECS`]).
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct Prefs {
-    // General
-    /// Arrow-key nudge distance (General → Keyboard Increment), points.
-    pub keyboard_increment: f64,
-    pub constrain_angle: f64,
-    pub corner_radius: f64,
-    pub disable_auto_add_delete: bool,
-    pub use_precise_cursors: bool,
-    pub show_tool_tips: bool,
-    pub anti_aliased_artwork: bool,
-    pub select_same_tint_percent: bool,
-    pub show_home_screen: bool,
-    pub use_preview_bounds: bool,
-    pub display_print_size: bool,
-    pub double_click_to_isolate: bool,
-    pub transform_pattern_tiles: bool,
-    pub scale_corners: bool,
-    /// Scale Strokes & Effects.
-    pub scale_strokes: bool,
-    pub zoom_with_mouse_wheel: bool,
-    /// A horizontal drag on a numeric field or its label steps its value (#400).
-    pub scrub_numeric_fields: bool,
-    /// Offset for Paste / duplicate (Illustrator pastes to the view centre; we offset by this).
-    pub paste_offset: f64,
-    // Selection & Anchor Display
-    pub selection_tolerance: f64,
-    pub object_selection_by_path_only: bool,
-    pub snap_to_point_tolerance: f64,
-    pub ctrl_click_selects_behind: bool,
-    pub zoom_to_selection: bool,
-    pub move_locked_with_artboard: bool,
-    pub anchor_size: u32,
-    pub handle_style: String,
-    pub highlight_anchors_on_hover: bool,
-    pub show_handles_multiple_anchors: bool,
-    pub hide_corner_widget_above: f64,
-    pub pen_rubber_band: bool,
-    pub curvature_rubber_band: bool,
-    // Type
-    pub type_size_increment: f64,
-    pub tracking_increment: f64,
-    pub baseline_shift_increment: f64,
-    pub show_east_asian_options: bool,
-    pub show_indic_options: bool,
-    pub type_selection_by_path_only: bool,
-    pub font_names_in_english: bool,
-    pub auto_size_area_type: bool,
-    pub font_preview: bool,
-    pub font_preview_size: String,
-    pub recent_fonts_count: u32,
-    pub missing_glyph_protection: bool,
-    pub highlight_alternate_glyphs: bool,
-    pub placeholder_text: bool,
-    // Units
-    pub units_general: String,
-    pub units_stroke: String,
-    pub units_type: String,
-    pub units_asian_type: String,
-    /// Numbers Without Units Are Points: a number typed with no unit into a length field in picas
-    /// is read in points (on by default; the reference app dims it unless a unit is Picas).
-    pub numbers_without_units_are_points: bool,
-    pub identify_objects_by: String,
-    // Guides & Grid
-    pub guide_color: String,
-    pub guide_style: String,
-    pub grid_color: String,
-    pub grid_style: String,
-    pub gridline_every: f64,
-    pub grid_subdivisions: u32,
-    pub grids_in_back: bool,
-    pub show_pixel_grid: bool,
-    // Smart Guides
-    pub smart_guide_color: String,
-    pub alignment_guides: bool,
-    pub object_highlighting: bool,
-    pub transform_tools_guides: bool,
-    pub construction_guides: bool,
-    pub construction_angles: String,
-    pub anchor_path_labels: bool,
-    pub measurement_labels: bool,
-    pub spacing_guides: bool,
-    pub snapping_tolerance: f64,
-    // Slices
-    pub show_slice_numbers: bool,
-    pub slice_line_color: String,
-    // Hyphenation
-    pub hyphenation_language: String,
-    pub hyphenation_exceptions: String,
-    /// Type › Options › Additional Fonts Folder: a folder (read with its subfolders) whose fonts
-    /// are listed and used as if installed (#683); empty for none.
-    pub fonts_folder: String,
-    // Performance & Storage (Plug-ins & Scratch Disks)
-    pub plugins_folder: String,
-    pub scratch_primary: String,
-    pub scratch_secondary: String,
-    // User Interface
-    pub ui_brightness: String,
-    pub canvas_color: String,
-    pub auto_collapse_icon_panels: bool,
-    /// User Interface › Show Tool Group Labels: the toolbar's group names (Select, Shapes, Draw…);
-    /// off, a faint dash separates the groups instead (#663).
-    pub tool_group_labels: bool,
-    pub open_documents_as_tabs: bool,
-    pub large_tabs: bool,
-    pub ui_scaling: f64,
-    pub scale_cursor_with_ui: bool,
-    /// UI language: `auto` (follow the system locale) or a language code such as `en`, `zh-hant`.
-    /// The list of languages belongs to the shell (`ui-egui` i18n); an unknown code reads as `auto`.
-    pub interface_language: String,
-    /// Windows and Linux: use the system's title bar and window buttons instead of the app bar
-    /// acting as the title bar (tiling window managers, desktops that draw their own decorations).
-    /// Read when the app starts. macOS always uses the system's.
-    pub system_title_bar: bool,
-    // Performance
-    pub gpu_performance: bool,
-    pub animated_zoom: bool,
-    /// Which graphics processor the desktop app asks for at startup (it takes effect after a
-    /// restart): `automatic`, `lowPower` (the integrated GPU on hybrid-graphics machines) or
-    /// `highPerformance` (the discrete one). The canvas is rasterized on the CPU and only
-    /// composited on the GPU, so the integrated GPU is plenty; presenting from the discrete GPU
-    /// through the integrated one made some hybrid laptops flicker (#306). Automatic is power
-    /// saving on Windows and macOS and the system's default GPU elsewhere, the one the desktop
-    /// runs on: a Wayland compositor may not show frames from another GPU (#502). Single-GPU
-    /// machines are unaffected.
-    pub gpu_preference: String,
-    pub history_states: u32,
-    pub real_time_drawing: bool,
-    /// Rasterizer worker threads; -1 = automatic.
-    pub render_threads: i32,
-    // File Handling
-    pub background_save: bool,
-    pub background_export: bool,
-    pub autosave_recovery: bool,
-    pub autosave_interval: u32,
-    pub recovery_folder: String,
-    pub recovery_off_for_complex: bool,
-    pub recent_files_count: u32,
-    pub low_res_proxy_eps: bool,
-    pub anti_aliased_bitmaps: bool,
-    pub update_links: String,
-    // Clipboard Handling
-    pub copy_as_svg: bool,
-    pub copy_as_pdf: bool,
-    pub copy_aicb: bool,
-    pub aicb_mode: String,
-    pub paste_text_formatting: String,
-    // Appearance of Black
-    pub black_on_screen: String,
-    pub black_output: String,
-    // Devices
-    pub touch_workspace: bool,
-    pub touch_gestures: bool,
-    // Graphic Styles panel
-    /// Override Character Color: a graphic style applied to type replaces its characters' fill
-    /// and stroke with the style's fills and strokes.
-    pub override_char_color: bool,
-    // Pattern editing
-    /// Object → Pattern → Tile Edge Color (`#rrggbb`): the tile edge and swatch bounds in pattern
-    /// editing mode.
-    pub pattern_tile_edge_color: String,
-    /// Eyedropper Options (`eyedropper.setOptions`; a preference group, see
-    /// [`cmd::prefscmds::PREF_GROUPS`]).
-    pub eyedropper: EyedropperOptions,
-    /// Edit → Transparency Flattener Presets: the user's presets (the built-in ones aren't stored).
-    /// Not a `prefs.set` key or group (resetting the preferences keeps them): `flattener.presets.*`
-    /// edit it.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub flattener_presets: Vec<cmd::FlattenerPreset>,
-    /// Width profiles saved to the Stroke panel's Profile list (`stroke.widthProfile.*`). Not a
-    /// Preferences dialog field, so it has no [`cmd::prefscmds::PREF_SPECS`] row.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub width_profiles: Vec<vectorcraft_doc::SavedProfile>,
-    /// General → Use Japanese Crop Marks: the style of Create Trim Marks and Effect → Crop Marks.
-    pub japanese_crop_marks: bool,
-    /// Appearance panel → New Art Has Basic Appearance (on): new art takes one fill and stroke;
-    /// off, the whole appearance of the last selection (`appearance.setNewArtBasic`).
-    pub new_art_basic: bool,
-    /// The Color Themes panel's saved themes (`colorTheme.*`): a local library, not a Preferences
-    /// dialog field, so it has no [`cmd::prefscmds::PREF_SPECS`] row and resetting keeps it.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub color_themes: Vec<cmd::colortheme::ColorTheme>,
-    /// New Document → Saved: the user's document presets (`file.newPresets.save`). A local
-    /// library, not a Preferences dialog field: resetting the preferences keeps it.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub new_doc_presets: Vec<cmd::newdoc::DocSettings>,
-    /// New Document → Recent: the settings of the last documents made (newest first).
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub recent_new_docs: Vec<cmd::newdoc::DocSettings>,
-    /// Edit → PDF Presets: the user's presets (the built-in ones aren't stored). A local library,
-    /// not a Preferences dialog field: resetting the preferences keeps it; `pdf.preset.*` edit it.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub pdf_presets: Vec<vectorcraft_pdf::PdfPreset>,
-    // File Handling (continued)
-    /// Where Save as Template and New from Template start ("" = `Documents/VectorCraft Templates`).
-    pub templates_folder: String,
-    /// Open older native files as "<name> [Converted]" so Save asks for a new name.
-    pub append_converted: bool,
-    /// File Handling → Use Compression: native saves are gzip-compressed (`document.save
-    /// {compress}` overrides it).
-    pub use_compression: bool,
-    /// Save for Web: the user's presets (the built-in ones aren't stored). A local library, not a
-    /// Preferences dialog field: resetting the preferences keeps it; `webExport.presets.*` edit it.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub web_export_presets: Vec<cmd::webexport::WebPreset>,
-    /// Save for Web: the settings the dialog opens on (`webExport.settings`); none until set.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub web_export_settings: Option<cmd::webexport::WebSettings>,
-    /// Edit → Print Presets: the user's presets ([Default] isn't stored). A local library, not a
-    /// Preferences dialog field: resetting the preferences keeps it; `print.presets.*` edit it.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub print_presets: Vec<cmd::printpresets::PrintPreset>,
-    /// Constrain Width and Height Proportions: the link between W and H in the Transform panel,
-    /// the Properties panel and the Control bar (their size fields pass `proportional` to
-    /// `object.setBounds`).
-    pub constrain_proportions: bool,
-    /// The tools' persistent options by store (a tool id, or a store a family shares: `liquify`
-    /// holds the Liquify tools' Global Brush Dimensions), see [`vectorcraft_tools::settings`]:
-    /// kept across tool switches and saved with the preferences. Not a Preferences dialog field:
-    /// resetting the preferences keeps them; `tool.setOption` edits them.
-    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub tool_settings: std::collections::BTreeMap<String, serde_json::Map<String, Value>>,
-    /// View → Perspective Grid presets: the user's (the built-in ones aren't stored). A local
-    /// library, not a Preferences dialog field: resetting the preferences keeps it;
-    /// `perspective.presets.*` edit it.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub perspective_presets: Vec<vectorcraft_tools::distort::perspective::GridDefinition>,
-    /// Blend Options set with no blend selected: what new blends start with
-    /// (`object.blend.options`; none: Smooth Color, Align to Page). A tool setting, not a
-    /// Preferences dialog field: it has no [`cmd::prefscmds::PREF_SPECS`] row and resetting the
-    /// preferences keeps it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub blend_options: Option<vectorcraft_doc::live::BlendDefaults>,
-    /// Perspective Grid Options (double-click the Perspective Grid tool): whether the Plane
-    /// Switching Widget shows and where (`perspective.widget.options`).
-    pub perspective_widget: vectorcraft_tools::distort::perspective::widget::WidgetOptions,
-}
-
-impl Default for Prefs {
-    fn default() -> Self {
-        let s = |v: &str| v.to_string();
-        Self {
-            keyboard_increment: 1.0,
-            constrain_angle: 0.0,
-            corner_radius: 12.0,
-            disable_auto_add_delete: false,
-            use_precise_cursors: false,
-            show_tool_tips: true,
-            anti_aliased_artwork: true,
-            select_same_tint_percent: false,
-            show_home_screen: true,
-            use_preview_bounds: false,
-            display_print_size: false,
-            double_click_to_isolate: true,
-            transform_pattern_tiles: false,
-            scale_corners: false,
-            scale_strokes: false,
-            zoom_with_mouse_wheel: false,
-            scrub_numeric_fields: true,
-            paste_offset: 10.0,
-            selection_tolerance: 3.0,
-            object_selection_by_path_only: false,
-            snap_to_point_tolerance: 2.0,
-            ctrl_click_selects_behind: true,
-            zoom_to_selection: true,
-            move_locked_with_artboard: false,
-            anchor_size: 3,
-            handle_style: s("solid"),
-            highlight_anchors_on_hover: true,
-            show_handles_multiple_anchors: true,
-            hide_corner_widget_above: 177.0,
-            pen_rubber_band: true,
-            curvature_rubber_band: true,
-            type_size_increment: 2.0,
-            tracking_increment: 20.0,
-            baseline_shift_increment: 2.0,
-            show_east_asian_options: false,
-            show_indic_options: false,
-            type_selection_by_path_only: false,
-            font_names_in_english: true,
-            auto_size_area_type: false,
-            font_preview: true,
-            font_preview_size: s("medium"),
-            recent_fonts_count: 10,
-            missing_glyph_protection: true,
-            highlight_alternate_glyphs: true,
-            placeholder_text: true,
-            units_general: s("points"),
-            units_stroke: s("points"),
-            units_type: s("points"),
-            units_asian_type: s("points"),
-            numbers_without_units_are_points: true,
-            identify_objects_by: s("objectName"),
-            guide_color: s("#4affff"),
-            guide_style: s("lines"),
-            grid_color: s("#c8c8c8"),
-            grid_style: s("lines"),
-            gridline_every: 72.0,
-            grid_subdivisions: 8,
-            grids_in_back: true,
-            show_pixel_grid: true,
-            smart_guide_color: s("#ff3dfc"),
-            alignment_guides: true,
-            object_highlighting: true,
-            transform_tools_guides: true,
-            construction_guides: true,
-            construction_angles: s(vectorcraft_tools::guides::DEFAULT_CONSTRUCTION_ANGLES),
-            anchor_path_labels: true,
-            measurement_labels: true,
-            spacing_guides: true,
-            snapping_tolerance: 4.0,
-            show_slice_numbers: true,
-            slice_line_color: s("#ff3f3f"),
-            hyphenation_language: s("English: USA"),
-            hyphenation_exceptions: String::new(),
-            fonts_folder: String::new(),
-            plugins_folder: String::new(),
-            scratch_primary: s("Startup"),
-            scratch_secondary: s("None"),
-            ui_brightness: s("mediumDark"),
-            canvas_color: s("matchUi"),
-            auto_collapse_icon_panels: false,
-            tool_group_labels: true,
-            open_documents_as_tabs: true,
-            large_tabs: false,
-            ui_scaling: 1.0,
-            scale_cursor_with_ui: false,
-            interface_language: s("auto"),
-            system_title_bar: false,
-            gpu_performance: true,
-            animated_zoom: true,
-            gpu_preference: s("automatic"),
-            history_states: 500,
-            real_time_drawing: true,
-            render_threads: -1,
-            background_save: true,
-            background_export: true,
-            autosave_recovery: true,
-            autosave_interval: 2,
-            recovery_folder: String::new(),
-            recovery_off_for_complex: false,
-            recent_files_count: 20,
-            low_res_proxy_eps: false,
-            anti_aliased_bitmaps: false,
-            update_links: s("askWhenModified"),
-            copy_as_svg: true,
-            copy_as_pdf: false,
-            copy_aicb: false,
-            aicb_mode: s("preserveAppearance"),
-            paste_text_formatting: s("keep"),
-            black_on_screen: s("accurate"),
-            black_output: s("accurate"),
-            touch_workspace: true,
-            touch_gestures: true,
-            override_char_color: true,
-            pattern_tile_edge_color: {
-                let [r, g, b] = vectorcraft_doc::LAYER_COLORS[0].1;
-                Color::rgb8(r, g, b).to_hex()
-            },
-            eyedropper: Default::default(),
-            flattener_presets: vec![],
-            width_profiles: vec![],
-            japanese_crop_marks: false,
-            new_art_basic: true,
-            color_themes: vec![],
-            new_doc_presets: vec![],
-            recent_new_docs: vec![],
-            pdf_presets: vec![],
-            templates_folder: String::new(),
-            append_converted: true,
-            use_compression: false,
-            web_export_presets: vec![],
-            web_export_settings: None,
-            print_presets: vec![],
-            constrain_proportions: false,
-            tool_settings: Default::default(),
-            perspective_presets: vec![],
-            blend_options: None,
-            perspective_widget: Default::default(),
-        }
-    }
+/// The values one action batch pass keeps for replay ([`Session::batch_input_notes`]).
+pub(crate) struct BatchInputNotes {
+    /// The batch depth whose steps are kept. Nested shape trails run deeper and keep their notes.
+    pub(crate) depth: u32,
+    /// What each step resolved beyond its requested params, in step order (null when nothing).
+    pub(crate) notes: Vec<Value>,
+    /// The estimated bytes the batch's kept values may still take; `None` once they exceeded it.
+    pub(crate) remaining: Option<usize>,
 }
 
 pub struct Session {
     docs: Vec<DocState>,
     active: Option<usize>,
+    preview_count: u64,
     pub prefs: Prefs,
+    /// The units the current workspace uses in place of Preferences ▸ Units ([`Session::unit`]);
+    /// the UI sets them when a workspace becomes current. Never saved with the preferences.
+    pub unit_overrides: units::UnitOverrides,
+    /// Whether Caps Lock is on, as the desktop host reports it; never saved with the preferences.
+    pub caps_lock: bool,
+    /// Whether a `view.capsLock` call has set [`Session::caps_lock`]. The desktop app keeps a state set before its
+    /// first reading of the host's Caps Lock, and takes the host's state at that reading when none was set.
+    pub caps_lock_set: bool,
+    /// Whether the window that shows this session can invert the colors under selected text
+    /// ([`Prefs::invert_text_selection`]), as the UI reports it; false without a window.
+    pub can_invert_text_selection: bool,
+    pub artboard_deletion_guard: Option<ArtboardDeletionGuard>,
     /// Fill/stroke for new art (the toolbar proxy).
     pub paint: PaintDefaults,
     /// Which proxy is in front (true = Fill, false = Stroke) — the X key toggles.
     pub fill_active: bool,
     /// Internal clipboard: the copied objects and the document resources they use.
     pub clipboard: Clipboard,
-    /// Executed commands (for actions and debugging).
-    pub journal: Vec<(String, Value)>,
+    /// The geometry that Copy Repeater Geometry copied last, for Paste Repeater Geometry.
+    pub(crate) repeater_geometry_clipboard: Option<Box<vectorcraft_doc::repeater::RepeaterGrid>>,
+    /// The Repeater made, changed or released last, whose settings a new Repeater starts from
+    /// with [`Prefs::repeater_last_settings`] on; not saved.
+    pub(crate) repeater_last: Option<cmd::repeater::last::LastRepeater>,
+    /// How many times Copy or Cut has put art, guides or artboards on [`Self::clipboard`].
+    pub(crate) copies: u64,
+    /// [`Self::clipboard`] holds what the last Copy or Cut put there, not what an import put there.
+    pub(crate) clipboard_copied: bool,
+    /// The host's system clipboard carries enhanced metafiles (Windows): Copy offers other apps an
+    /// EMF of the copied objects besides its other formats. Off by default.
+    pub clipboard_metafile: bool,
+    /// Executed commands (for actions and debugging), the most recent ones kept ([`Journal`]).
+    pub journal: Journal,
+    /// About the most memory the undo steps of all the open documents may keep together
+    /// ([`History::bytes`]): past it the oldest steps of any of them go, but each keeps its last
+    /// [`History::MIN_STEPS`] undo (and redo) steps. [`default_history_budget`] by default.
+    pub history_budget: usize,
+    /// The budget and histories [`Session::trim_histories`] last left, so it does not count the
+    /// steps again while none of them changed.
+    pub(crate) histories_seen: Option<history::HistoriesSeen>,
     pub(crate) tool: Box<dyn Tool>,
     /// While Cmd lends `tool` (a selection tool) for a drag: the tool it was lent to, which comes
     /// back as it was at the release ([`Session::pointer`]).
     pub(crate) lender: Option<Box<dyn Tool>>,
+    /// The lender available to preview cancellation while the borrowed tool deactivates.
+    pub(crate) returning_lender: Option<Box<dyn Tool>>,
+    /// While tool actions that end by switching back to a tool that paints with the chosen colors
+    /// are applied (the Eyedropper's sample into a stop of the Live Paint Bucket's gradient), and
+    /// while a tool such a tool lent is deactivated as it goes back, that tool's id: their paint
+    /// commands change the colors it paints with ([`Session::tool_paints`]).
+    pub(crate) back_to_painter: Option<&'static str>,
+    /// Whose gradient the stop was on when the Eyedropper was last armed to sample into one
+    /// (`tool.setOption {stop}`), when it was the gradient a tool paints with
+    /// ([`Session::painting_tool`]); None for a stop of the selection's paint. A pick armed for
+    /// such a stop samples only into a stop selected on that gradient, and otherwise ends.
+    pub(crate) stop_pick: Option<cmd::gradient::StopOwner>,
+    /// The point and document revision the Eyedropper was armed for.
+    freeform_point_pick: Option<tooling::FreeformPointPick>,
+    /// Pointer and key input that came while the tool computed an edit on another thread, each with
+    /// its number and view, made in order once the edit is applied.
+    held_input: std::collections::VecDeque<(u64, tooling::HeldInput, ViewInfo)>,
+    /// The number the next pointer or key event handed to the session gets.
+    input_count: u64,
+    /// The number of the event whose handling started the edit the tool is computing.
+    edit_started_by: Option<u64>,
+    /// Set while the tool's edit and the input held for it are applied: the commands that run then
+    /// do not start applying them again.
+    settling_tool_edit: bool,
+    /// Requests for the UI from making held input where nothing could take them (a command, a tool
+    /// switch), which the next [`Session::tool_poll`] returns.
+    held_ui: Vec<UiRequest>,
+    /// The active document (its uid) and its [`History::step`] when the tool last handled a pointer
+    /// event or drew its overlays: when they differ at the next one, the tool is told first
+    /// ([`vectorcraft_tools::Tool::history_moved`]). None until the first.
+    pub(crate) tool_step: Option<(u64, (u64, u64))>,
+    /// How many times Undo or Redo has stepped through a document's history, on their own or as
+    /// steps of a batch ([`Session::unrecorded_gesture`]).
+    pub(crate) history_steps: u64,
+    /// The selection of the active document (its uid) as Cmd lent `tool`: what the lent tool's
+    /// gesture found, so that one that leaves it as it was picks nothing.
+    pub(crate) selection_at_lend: Option<(u64, vectorcraft_doc::Selection)>,
+    /// The selection a lent tool's gesture changed and left as it gave `lender` back, in the
+    /// document (its uid) it was made in: while it is still that document's selection, the anchors
+    /// in it are ones picked, not the Pen's last anchor, and Copy and Cut take them with the Pen or
+    /// Curvature tool back too (#6123).
+    pub(crate) lent_selection: Option<(u64, vectorcraft_doc::Selection)>,
     /// The selection tool chosen last (Selection, Direct Selection or Group Selection): the one Cmd
     /// lends the other tools. None until one is chosen.
     pub(crate) last_selection_tool: Option<&'static str>,
+    /// Temporary choice for a drawing tool's current Cmd/Ctrl hold.
+    pub(crate) lent_selection_override: Option<&'static str>,
+    /// Direct Selection or Group Selection, whichever was chosen last: the one Cmd lends the
+    /// Selection tool. None until one is chosen.
+    pub(crate) last_part_selection_tool: Option<&'static str>,
+    /// The selection tool Cmd lent the last press, which also takes the double-click or
+    /// triple-click that follows it, with the uid of the document and the id of the tool it was
+    /// lent from: a follow-up in another document, after a tool switch (also one back to the same
+    /// tool) or after the tool starts afresh is not lent. None when the press was not lent.
+    pub(crate) press_lent: Option<(Option<u64>, &'static str, &'static str)>,
+    /// The uid of the document in which a Cmd press with the Selection tool armed Select Behind
+    /// ([`Session::behind_armed`]): Cmd has been held since. None once Cmd is let go, the tool
+    /// changes or another document becomes active.
+    pub(crate) behind_armed: Option<Option<u64>>,
+    /// The selection tool a Cmd press would borrow at the pointer, as [`Session::hover_tool_at`]
+    /// or [`Session::cursor`] last found it with Cmd held (None inside when it found none), with
+    /// the document state, active tool and keys it was found for. None when it was last asked
+    /// without Cmd.
+    pub(crate) hover_lent: Option<(tooling::HoverKey, Option<&'static str>)>,
+    pub(crate) borrowed_handle_hover: Option<tooling::BorrowedHandleHover>,
     pub(crate) last_view: ViewInfo,
+    /// The document the next press was made on ([`Session::set_press_shown`]).
+    press_shown: Option<ShownDocument>,
+    /// The points and segments picked on the art the held press was made on ([`Session::put_back_shown_picks`]).
+    shown_picks: Option<tooling::ShownPicks>,
+    /// The selection tools' measurements for the active document as it is: a pointer move or a
+    /// cursor asked for again over an unchanged document and selection measures nothing again.
+    pub(crate) preview_memo: vectorcraft_tools::select::PreviewMemo,
     depth: u32,
+    /// Suppresses undo step subjects for explicit targets and edits to parts of objects.
+    suppress_step_subject: bool,
+    /// Set while saved steps play ([`Session::replay`]): [`Session::execute`] then takes keys the
+    /// command's params description doesn't name instead of refusing them.
+    replaying: bool,
+    /// Set when a command that draws a shape was journaled outside saved steps
+    /// ([`Session::take_shape_drawn`]).
+    shape_drawn: bool,
+    /// The categories `prefs.reset` reset, `None` for every one ([`Session::take_prefs_resets`]).
+    prefs_resets: Vec<Option<&'static str>>,
+    /// The saved export presets deleted since the last [`Session::take_deleted_export_presets`].
+    pub(crate) deleted_export_presets: std::collections::BTreeSet<String>,
+    /// The last file each open document was saved to as its own ([`Session::take_saved_files`]).
+    saved_files: Vec<cmd::fileio::SavedFile>,
     /// Set when the active tool panicked (see [`guard`]); reported by the next tool event.
     tool_panic: Option<EngineError>,
+    /// How many times switching or closing documents, or replacing the active one, has started the
+    /// tool afresh ([`Session::tool_resets`]).
+    tool_resets: u64,
+    /// Whether the tool's options were set after it last started afresh
+    /// ([`Session::tool_set_since_reset`]).
+    tool_set_since_reset: bool,
     /// Draw Normal / Behind / Inside (toolbar drawing modes).
     pub draw_mode: DrawMode,
     /// The path new art is drawn inside (Draw Inside).
     pub draw_inside: Option<NodeId>,
+    /// How many times `view.drawMode` picked a drawing mode. A document left in Draw Inside gets
+    /// it back when it is current again only while this is unchanged ([`DocState::draw_inside_left`]).
+    pub(crate) draw_mode_picks: u64,
     untitled_counter: u32,
     /// Session-level state of the menu commands (saved selections, guide lock).
     pub(crate) menu: cmd::menucmds::MenuState,
@@ -837,9 +270,23 @@ pub struct Session {
     /// shared by the Gradient tool's annotator, the Gradient and Color panels and agents: read it
     /// with [`Session::selected_stop`].
     pub(crate) gradient_stop: Option<(usize, cmd::gradient::StopOwner)>,
+    /// Successful `gradient.selectStop` commands on any gradient, including the same index or none.
+    pub(crate) gradient_stop_writes: u64,
+    /// Live watches for successful gradient stop and midpoint selection commands, keyed by gradient owner.
+    pub(crate) gradient_selections: Vec<(StopOwner, std::sync::Weak<std::sync::atomic::AtomicU64>)>,
+    /// The Gradient panel's selected midpoint diamond (the one after that stop) and whose gradient it was selected
+    /// on: read it with [`Session::selected_gradient_midpoint`].
+    pub(crate) gradient_mid: Option<(usize, cmd::gradient::StopOwner)>,
+    /// Successful `gradient.selectMidpoint` commands on any gradient, including the same index or none.
+    pub(crate) gradient_midpoint_writes: u64,
     /// The Appearance panel's active fill/stroke row (`appearance.setActiveItem`); not saved. Read
     /// it through [`Session::appearance_item`], which drops it once the selection changes.
     pub(crate) active_appearance_item: Option<cmd::appearance::ActiveItem>,
+    /// Successful `appearance.setActiveItem` commands outside a preview, including the same row or none.
+    pub(crate) appearance_item_writes: u64,
+    /// What the Eyedropper picked up last (`appearance.copyFrom`): an Alt-click with nothing
+    /// selected puts it on the object clicked (#4382). Not saved.
+    pub(crate) eyedropper_sample: Option<Arc<vectorcraft_doc::Node>>,
     /// The last solid colour applied (the toolbar's Color button; `,` applies it again).
     pub last_solid: Color,
     /// The last gradient applied (the toolbar's Gradient button; `.` applies it again).
@@ -851,15 +298,118 @@ pub struct Session {
     pub(crate) pending_paint: Option<Paint>,
     /// User Defined and loaded swatch libraries (Window → Swatch Libraries); not saved.
     pub swatch_libraries: cmd::swatchlib::Libraries,
+    /// The local folder of material packages, set by the desktop app without loading their images.
+    pub material_library_dir: Option<String>,
+    /// A desktop worker may parse an ambientCG archive before its matching install command.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub prepared_material_source: Option<cmd::materials::ambientcg::PreparedDownload>,
+    /// Where Create Font and `document.installFont` install fonts; `None` until the app sets it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub own_fonts: Option<Arc<font_install::OwnFonts>>,
+    /// The graph designs of the documents loaded as swatch libraries (Window → Swatch Libraries →
+    /// Other Library…), for the Graph Column and Graph Marker dialogs; not saved.
+    pub graph_design_libraries: cmd::swatchlib::DesignLibraries,
     /// The selected freeform gradient point (`paint.freeform.selectPoint`) and whose gradient it
     /// was selected on: read it with [`Session::selected_freeform_point`].
     pub(crate) freeform_point: Option<(usize, cmd::gradient::StopOwner)>,
     /// User Defined and loaded graphic style libraries (Window → Graphic Style Libraries); not saved.
     pub style_libraries: cmd::stylelib::Libraries,
+    /// User Defined and loaded symbol libraries (Window → Symbol Libraries); not saved.
+    pub symbol_libraries: cmd::symbollib::Libraries,
+    /// User Defined and loaded brush libraries (Window → Brush Libraries); not saved.
+    pub brush_libraries: cmd::brushlib::Libraries,
+    /// The custom arrowheads of the arrowheads file (`stroke.arrowheads.*`); none without one.
+    pub arrowheads: cmd::arrowheads::Arrowheads,
+    /// The custom bevels of the bevels file (`threeD.bevels.*`); none without one.
+    pub bevels: cmd::bevels::Bevels,
+    /// The id each loaded library outside a request's read roots has been shown under, by its own id
+    /// ([`cmd::swatchlib::concealed_library_ids`]), kept for the session.
+    shown_library_ids: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
     /// The Libraries panel's libraries of graphics, colours and text styles (`library.*`).
     pub libraries: cmd::library::Libraries,
-    /// URLs recently given in the Attributes panel (`attributes.set {url}`), newest first; not saved.
+    /// Where the saved PDF presets are kept, one file each; `None`: only for the session
+    /// ([`Session::attach_pdf_preset_store`]).
+    pdf_preset_dir: Option<std::path::PathBuf>,
+    /// The custom dictionary file Edit › Spelling › Add and Edit Custom Dictionary save to; `None`:
+    /// the words are kept only for the process ([`Session::attach_custom_dictionary`]).
+    dictionary_file: Option<std::path::PathBuf>,
+    /// Where the ICC profiles `color.loadProfile` loads are kept; `None`: only for the process
+    /// ([`Session::attach_profile_store`]).
+    profile_dir: Option<std::path::PathBuf>,
+    /// The file Edit › Color Settings are kept in; `None`: only for the process
+    /// ([`Session::attach_color_settings`]).
+    color_settings_file: Option<std::path::PathBuf>,
+    /// Where the plug-ins `plugin.install` installs are kept; `None`: only for the process
+    /// ([`Session::attach_plugin_store`]).
+    plugin_dir: Option<std::path::PathBuf>,
+    /// Plug-in loads running on worker threads, oldest first ([`Session::poll_plugin_loads`]).
+    plugin_loads: std::collections::VecDeque<store::PluginLoad>,
+    /// Whether the loads of the stored plug-ins and of the plug-ins folder go on after the call
+    /// that starts them ([`Session::load_plugins_in_background`]).
+    plugin_loads_in_background: bool,
+    /// The Language packs' generation the documents were last laid out for
+    /// ([`Session::poll_language_packs`]).
+    packs_seen: u64,
+    /// The Scripts folder, whose scripts File › Scripts lists; `None`: no folder
+    /// ([`Session::attach_scripts_dir`]).
+    scripts_dir: Option<std::path::PathBuf>,
+    /// The Startup Scripts folder, whose scripts `script.startup.run` runs; `None`: no folder
+    /// ([`Session::attach_startup_scripts_dir`]).
+    startup_scripts_dir: Option<std::path::PathBuf>,
+    /// How listings of the Scripts and Startup Scripts folders measure their time
+    /// ([`Session::set_script_listing_clock`]).
+    script_listing_clock: script::folder::Clock,
+    /// The folder of File Info's metadata templates; `None`: no folder
+    /// ([`Session::attach_metadata_templates_dir`]).
+    metadata_templates_dir: Option<std::path::PathBuf>,
+    /// The folder of the New Document profiles `file.new` starts documents from; `None`: none,
+    /// every document starts with the defaults ([`Session::attach_new_doc_profiles`]).
+    new_doc_profile_dir: Option<std::path::PathBuf>,
+    /// The folder of the proof setups `view.proofSetup.save` saves by name and View → Proof Setup
+    /// lists; `None`: no folder ([`Session::attach_proof_setups`]).
+    proof_setup_dir: Option<std::path::PathBuf>,
+    /// How many proof setup files `view.proofSetup.save` wrote ([`Session::proof_setup_saves`]).
+    proof_setup_saves: u64,
+    /// The folder of each script's data folder (`Folder.userData`), beside which the grants file
+    /// keeps the file access people allowed scripts; `None`: no folder
+    /// ([`Session::attach_script_data`]).
+    script_data_dir: Option<std::path::PathBuf>,
+    /// A filter's output that a run made in the background handed in for `plugin.run` to apply
+    /// ([`cmd::plugin::FilterRun::hand_in`]); the next `plugin.run` takes it.
+    plugin_output: Option<cmd::plugin::HandedIn>,
+    /// The files a person picked for the plug-in run that starts next
+    /// ([`Session::hand_plugin_files`]); that run spends them, whatever it does.
+    plugin_files: Option<cmd::plugin_files::Handed>,
+    /// Folders of the app's own data, whose files no plug-in is given
+    /// ([`Session::keep_from_plugins`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    own_dirs: Vec<std::path::PathBuf>,
+    /// What each panel plug-in keeps between its events, by plug-in id (`plugin.panelEvent`): the
+    /// `state` it last returned, handed back with its next event, with the plug-in's
+    /// [`vectorcraft_plugins::registry::removed_at`] when it was given the state it answered: a
+    /// removal in any session since ends it. Not saved.
+    panel_states: std::collections::BTreeMap<String, (u64, serde_json::Value)>,
+    /// The modules a load in another place checked, with the manifest it read
+    /// ([`Session::hand_in_checked_plugin`]), the newest last.
+    plugin_checked: Vec<cmd::plugin::Checked>,
+    /// The run of a filter that calls commands that holds the documents while the web build's
+    /// plug-in worker runs it ([`cmd::plugin::FilterRun::begin_calls`]).
+    plugin_calling: Option<cmd::plugin::Calling>,
+    /// What a person approved for the next `plugin.install` ([`Session::approve_plugin_install`]);
+    /// that install spends it, whatever it does.
+    plugin_install_approval: Option<cmd::plugin::InstallApproval>,
+    /// `plugin.install` takes `grant` and `allowHeavy` from any request
+    /// ([`Session::allow_plugin_grants_from_requests`]).
+    plugin_grants_from_requests: bool,
+    /// URLs recently given in the Attributes panel (`attributes.set {url}`), newest first, at most
+    /// [`cmd::RECENT_URLS`]; not saved.
     pub recent_urls: Vec<String>,
+    /// The saved tracing presets' revision and latest changes ([`Session::trace_presets_revision`]).
+    pub(crate) trace_preset_changes: cmd::TracePresetChanges,
+    /// The saved PDF and flattener presets' revision ([`Session::export_presets_revision`]).
+    export_presets_revision: u64,
+    /// How many times another document became the current one ([`Session::activations`]).
+    activations: u64,
     /// The language the UI is drawn in (a language code, never `auto`), set by the UI each frame;
     /// `None` without one (headless), where an explicit `interfaceLanguage` preference counts.
     /// Japanese gives new type the Japanese defaults ([`Session::japanese_interface`]).
@@ -867,17 +417,212 @@ pub struct Session {
     /// Parameters the running top-level command resolved from the preferences or the clock, added
     /// to its journal entry so a replay does the same ([`Session::note_journal`]).
     journal_note: serde_json::Map<String, Value>,
+    /// The child parameters one action batch pass keeps for replay, at its batch depth.
+    pub(crate) batch_input_notes: Option<BatchInputNotes>,
     /// The depth of the command whose values [`Session::note_journal`] keeps: 1 (the top-level
     /// command), or a step's while a batch runs it ([`Session::execute_step`]).
     note_depth: u32,
-    /// While `command.batch` runs: the documents its steps closed or replaced (Revert), which an
-    /// error brings back; `None` otherwise.
-    pub(crate) batch_stash: Option<Vec<DocState>>,
+    /// The running top-level query command changed the selection and is journaled like any other
+    /// command ([`Session::journal_query`]).
+    journal_query: bool,
+    /// The running top-level command changed only the paint defaults, as the Live Paint Bucket
+    /// or `defaultsOnly: true` has a paint command do, when new art would have taken this
+    /// appearance (none: nothing selected): unless a later batch step changes it, the selection's
+    /// appearance does not replace the defaults afterwards ([`Session::inherit_new_art`]).
+    pub(crate) defaults_only_ran: Option<Option<cmd::newart::NewArtSource>>,
+    /// From `edit.undoGroup.begin` to `edit.undoGroup.end`: the name of the undo step (`None`: after
+    /// its first edit). Each document opened or created meanwhile opens an undo group of its own
+    /// ([`Session::add_document`]). `None` otherwise.
+    pub(crate) explicit_undo_group: Option<Option<String>>,
+    /// While `command.batch` runs: the documents its steps closed or replaced (Revert) and the
+    /// journal before they canceled an undo group, which an error brings back; `None` otherwise.
+    pub(crate) batch_stash: Option<interaction::BatchStash>,
+    /// Selection commands to replay before a batch step switches documents. Present only
+    /// while running that step. The optional document UID identifies the departing undo group.
+    pub(crate) batch_step_prefix: Option<Vec<(Option<u64>, journal::JournalEntry)>>,
+    /// The running command or tool is restoring a saved selection.
+    pub(crate) restoring_selection: bool,
+    /// After `command.batch` ran its steps, until the top-level command notes its entry in the undo
+    /// groups: for each step, the documents ([`DocState::uid`]) whose undo groups it belongs to, and
+    /// the index of the document it left active when it changed the active document.
+    pub(crate) batch_steps: Option<Vec<BatchStepGroups>>,
+    /// After `command.batch` kept a color-mode step's new-art colors, or a pattern command recorded
+    /// the new-art paints it changed, until the top-level command has inherited the selection's
+    /// appearance: the documents ([`DocState::uid`]) whose newest history step takes the colors the
+    /// command finally left.
+    pub(crate) batch_paint_docs: Vec<u64>,
+    /// Bounded identity notifications for subscribed frontends and the compatibility rename record.
+    /// Contains names and tokens only, without retaining document or collection snapshots.
+    pub(crate) swatch_renames: swatch_state::Notifications,
+    /// The composite fonts (lowercase names) that the open documents defined when the font
+    /// database was last brought in step with them ([`cmd::compositefonts::sync`]).
+    pub(crate) composite_names: Vec<String>,
+    /// Every composite font (lowercase name) this session has registered in the font database:
+    /// type read for opening may have been laid out in one that is gone by the time it opens.
+    pub(crate) composite_names_registered: std::collections::HashSet<String>,
+    /// While a command that changes nothing in the document runs (a query, or one of
+    /// [`command_sets::JOURNALED_READS`]): it reads the instance of an object selected in a symbol
+    /// instance's art.
+    pub(crate) reading: bool,
+    /// While [`Session::place_read`] runs `file.place`: the file read for it, which the command
+    /// places instead of reading the file; `None` otherwise.
+    pub(crate) place_hand_off: Option<cmd::place::PlaceRead>,
+    /// While a script places or relinks a file as an image: `Some(true)`, and `file.place` or
+    /// `links.relink` refuses a file that holds no image before the document changes, setting it to
+    /// `Some(false)`; `None` otherwise.
+    pub(crate) image_only: std::cell::Cell<Option<bool>>,
+    /// While a script places a file as a group of vector art: `Some(true)`, and `file.place` refuses
+    /// a file before the document changes when it holds an image or text, setting this to
+    /// `Some(false)`, or when its first page or artboard shows no art; `None` otherwise.
+    pub(crate) vector_only: std::cell::Cell<Option<bool>>,
+    /// While [`Session::place_queue_read`] runs `file.place.queue`: the files read for it, which
+    /// the command loads the place cursor with instead of reading them; `None` otherwise.
+    pub(crate) queue_hand_off: Option<cmd::place::QueueRead>,
+    /// The automation roots in force when the place cursor was last loaded (`None`: none were).
+    /// The cursor places its files later, on a click that may come from the person at the
+    /// keyboard: those files, and the files they link to, are read under these roots, so a queue
+    /// an agent loaded never reads beyond what it was given.
+    pub(crate) place_queue_roots: Option<std::sync::Arc<file_access::AutomationRoots>>,
+    /// How many times the place cursor has been loaded ([`Session::place_queue_loads`]).
+    pub(crate) place_queue_loads: u64,
+    /// While [`Session::import_image_read`] runs `clipboard.importImage`: the image read for it,
+    /// which the command loads instead of reading `dataBase64`; `None` otherwise.
+    pub(crate) image_hand_off: Option<cmd::clipboard::ImageRead>,
+    /// The images read and converted for the next `links.embed` ([`Session::hand_in_embed`]).
+    pub(crate) embed_hand_off: Option<cmd::links::EmbedRead>,
+    /// What a [`cmd::TraceRun`] traced, until the next `imageTrace.make` or
+    /// `imageTrace.makeAndExpand` takes it ([`cmd::Traced::hand_in`]).
+    pub(crate) trace_hand_off: Option<cmd::Traced>,
+    /// What a [`cmd::CenterlineRun`] traced, until the next `addon.pathtools.centerline` takes it
+    /// ([`cmd::CenterlineFound::hand_in`]).
+    pub(crate) centerline_hand_off: Option<std::sync::Arc<cmd::CenterlineFound>>,
+    /// The Concept to Vector providers and the jobs made with them ([`cmd::conceptvector`]); not
+    /// saved.
+    pub(crate) concept: cmd::conceptvector::ConceptState,
+    /// The installed fonts a [`cmd::RetypeSearch`] found, until the next `type.retype` or
+    /// `type.retypeFonts` takes it ([`cmd::RetypeFound::hand_in`]).
+    pub(crate) retype_hand_off: Option<cmd::RetypeFound>,
+    /// Whether a click or drag of the place cursor asks the frontend to place its file
+    /// ([`UiRequest::Place`]) instead of running `file.place`: the desktop app sets it to read the
+    /// file off the UI thread. False: the file is placed at once.
+    pub place_cursor_requests: bool,
+    /// While [`Session::prepare_package`] runs `file.package`: the package the command prepared,
+    /// which it leaves here instead of writing it; `None` otherwise.
+    pub(crate) package_hand_off: Option<Option<cmd::package::Package>>,
+    /// Encoded files handed to [`Session::prepare_web_export`] instead of being written.
+    pub(crate) web_hand_off: Option<Option<cmd::webexport::WebExportFiles>>,
+    /// While [`Session::prepare_screen_export`] runs `document.exportForScreens` or
+    /// `assets.export`: the export the command prepared, which it leaves here instead of writing
+    /// it; `None` otherwise.
+    pub(crate) screens_hand_off: Option<Option<cmd::fileio::ScreenExport>>,
+    /// While [`Session::prepare_mesh_export`] runs `assets.export3D`: the export the command
+    /// prepared, which it leaves here instead of making its files; `None` otherwise.
+    pub(crate) mesh_hand_off: Option<Option<cmd::MeshExport>>,
+    /// While [`Session::prepare_print`] runs `file.print`: the job the command prepared, which it
+    /// leaves here instead of composing it; `None` otherwise.
+    pub(crate) print_hand_off: Option<Option<cmd::print::PrintTask>>,
+    /// The check the app makes of the files an export it runs is about to write: when it holds for
+    /// any planned output before writing, `document.exportForWeb`, `document.exportForScreens`, `assets.export` and
+    /// `assets.export3D` write nothing and reply `{replaces: [path…]}` with those, for the app to
+    /// ask about. A collision during commit can follow already completed files.
+    /// A preset folder outside the read roots uses relative names in its reply.
+    /// The app sets it for the one command; `None` otherwise, and the files are
+    /// replaced.
+    pub replace_check: Option<cmd::fileio::ReplaceCheck>,
     /// Where Data Recovery keeps its copies ([`cmd::recovery`]).
     pub recovery: cmd::recovery::Recovery,
+    /// The running script's job, while there is one: the mutation lease ([`script`]).
+    pub(crate) script_key: Option<script::JobKey>,
+    /// The named script engines this session keeps ([`script`]).
+    pub(crate) script_engines: script::EnginesKey,
+    /// Stops the running script at its next instruction; the same flag for every run.
+    pub(crate) script_stop: vectorcraft_js::Interrupt,
+    /// The report of the run that ended last.
+    pub(crate) script_report: Option<Value>,
+    /// The Script Console's lines ([`script::console`]).
+    pub(crate) script_console: script::console::Console,
+    /// The runs started in this session, which numbers each run's console lines.
+    pub(crate) script_runs: u64,
+    /// `script.run` starts the job and returns, and the frontend advances it once per frame
+    /// ([`Session::script_pump`]). Off, `script.run` advances it to its end.
+    pub script_frames: bool,
+    /// The runs `script.startup.run` queued in the app, each started when the run before it ends
+    /// ([`Session::script_pump`]).
+    pub(crate) script_queue: std::collections::VecDeque<script::startup::Queued>,
+    /// The file access scope of the request that queued [`Self::script_queue`], in which each queued
+    /// run starts and is read.
+    pub(crate) script_queue_scope: Option<file_access::ScopeHandle>,
+    pub(crate) script_queue_then: Option<script::Request>,
+    /// While a startup script runs: the launch marker's entry naming it
+    /// ([`vectorcraft_plugins::safe_mode::loading`]).
+    pub(crate) startup_loading: Option<vectorcraft_plugins::safe_mode::Loading>,
+    /// The queued runs that could not start, as (name, error), until the frontend takes them
+    /// ([`Session::take_startup_failures`]).
+    pub(crate) startup_failures: Vec<(String, String)>,
+    /// Each open document's highest next id a run has seen, by [`DocState::uid`].
+    pub(crate) script_high_water: std::collections::HashMap<u64, u64>,
+    /// The styles the steps of a batch a script runs removed or renamed and the documents they
+    /// reverted ([`script::note_style_lists`]).
+    pub(crate) script_style_trail: script::StyleTrail,
+    /// While a slice of a script runs in this session.
+    pub(crate) script_in_run: bool,
+    /// The ScriptUI palettes the named engines' runs showed, and the events that wait for a run
+    /// ([`script::palettes`]).
+    pub(crate) script_palettes: script::palettes::Palettes,
+    /// A script's `file.new` asked for Overprint Preview, which is turned on when the run ends and
+    /// is not turned on when the run fails.
+    pub(crate) overprint_after_run: bool,
+    /// The one command a member of the script object model runs past
+    /// [`script::refused_to_scripts`] while it is set: `file.print` for `Document.print`, after the
+    /// member checked its options and its file.
+    pub(crate) script_unfenced: Option<&'static str>,
+    /// The printers the frontend lists for the next run, which takes them: `app.printerList` and
+    /// `Document.print` to a printer read them. `None`: scripts cannot print to a printer here.
+    pub script_printers: Option<script::printing::Printers>,
+    /// The jobs the last run that printed to a printer prepared, until the frontend takes them
+    /// ([`Session::take_script_prints`]).
+    pub(crate) script_prints: Vec<script::printing::PreparedPrint>,
+    /// The copy of the frontend's workspaces the next run takes: `app.saveWorkspace` and the other
+    /// workspace methods change it. `None`: there are no workspaces here.
+    pub script_workspaces: Option<Box<dyn script::workspaces::ScriptWorkspaces>>,
+    /// The changes the kept runs made to the workspaces, until the frontend takes them
+    /// ([`Session::take_script_workspace_changes`]).
+    pub(crate) script_workspace_changes: Vec<script::workspaces::WorkspaceChange>,
+    /// The desktop app supplies each window by (document uid, runtime window identity) while a
+    /// script runs. Scripts read them as `Document.views`, and the app applies their zoom, center,
+    /// and screen mode. This list is empty without windows (headless).
+    /// View state: not saved, not undoable, and a run that fails keeps what it changed.
+    pub window_views: Vec<((u64, u64), WindowView)>,
+    /// Write recovery copies of the unsaved documents before a run, and don't start without them.
+    pub script_copy_first: bool,
     /// While the active tool's actions run: their commands aren't "a command from outside the
     /// tool" ([`Session::after_command`]).
     pub(crate) in_tool_actions: bool,
+    /// A Deselect notification to deliver after the active tool's actions finish.
+    pub(crate) pending_deselection: bool,
+    /// The events plug-ins react to that wait for delivery, and how the documents were at the last
+    /// check ([`plugin_events`]).
+    pub(crate) plugin_events: plugin_events::PluginEvents,
+    /// The frontend delivers plug-in events by the frame ([`Session::deliver_plugin_events`]). Off,
+    /// each top-level command delivers them when it ends. When on, the frontend calls
+    /// [`Session::begin_plugin_event_frame`] once before each frame's deliveries.
+    pub plugin_event_frames: bool,
+    /// The warnings of the previews that settling an interaction applied, while a top-level command
+    /// or the tool's actions collect them ([`Session::collect_settled_warnings`]).
+    settled_warnings: Option<Vec<String>>,
+    /// The interaction a command from outside the tool set aside while it runs
+    /// ([`Session::outside_interaction`]).
+    held_interaction: Option<HeldInteraction>,
+    /// While [`Session::preview`] runs its command: its edits are the interaction's own.
+    previewing: bool,
+    /// While [`Session::check_before_edit`] runs a command: its first edit stops it.
+    checking_before_edit: bool,
+    /// While [`cmd::oncanvas::holding`] runs a command: the turned blend keys its edit keeps in the
+    /// placement they are drawn in.
+    held_keys: Option<vectorcraft_doc::hit::HeldKeys>,
+    /// The images Remove Background decoded during the interaction's preview steps, emptied when
+    /// it ends ([`cmd::DecodedImages`]).
+    pub(crate) decoded_images: cmd::DecodedImages,
     /// Envelope Options with no envelope selected: the options and fidelity new envelopes get
     /// (`None`: the reference app's defaults, fidelity 50); not saved.
     pub(crate) envelope_defaults: Option<(vectorcraft_doc::live::EnvelopeOptions, f64)>,
@@ -886,14 +631,71 @@ pub struct Session {
     pub(crate) liquify_stroke: Option<Box<cmd::distortcmds::LiquifyStroke>>,
     /// A press on the Plane Switching Widget is under way: its drag and release are the widget's.
     pub(crate) plane_widget_press: bool,
+    /// The pointer button is held: the last pointer event was a press or a drag, not a release or
+    /// a move ([`Session::pointer_held`]).
+    pub(crate) pointer_held: bool,
+    /// The active tool, or the tool it lends for the press, took the press the pointer holds. A tool
+    /// chosen or started afresh since the press took none ([`Session::tool_holds_press`]).
+    pub(crate) tool_pressed: bool,
+    /// While [`Session::pointer_samples`] feeds a pass's samples to the tool, the tool's previews are
+    /// held in [`Self::sampled_preview`] instead of being applied.
+    pub(crate) holds_previews: bool,
+    /// The last preview the tool asked for during [`Session::pointer_samples`], not yet applied. It is
+    /// applied before any other action of the tool, before a preview of another command, and when the
+    /// samples end.
+    pub(crate) sampled_preview: Option<(String, serde_json::Value)>,
+    /// [`Session::pointer_samples`] is feeding a batch of samples to the tool: what their previews drew is
+    /// on show only once the batch ends ([`Interaction::copy_shown`]).
+    pub(crate) feeds_samples: bool,
+    /// The [`crate::Interaction::id`] the tool's last `Action::Begin` began or joined, until the tool commits or
+    /// cancels it. It stays set when something else ends the interaction, so the rest of the gesture does not act on
+    /// an interaction opened since ([`Session::tool_drag_ended`]).
+    pub(crate) tool_drag: Option<u64>,
+    /// The tool closed its drag while the press goes on, so a drag the same press starts over does not
+    /// join an interaction opened since. Cleared when that drag opens its own interaction and when the
+    /// press ends.
+    pub(crate) ended_gesture: bool,
+    /// The press under way, from its press to its release, also after a move that shows the button
+    /// was let go elsewhere ([`Self::pointer_held`] is false from there on).
+    pub(crate) press_drag: Option<tooling::PressDrag>,
+    /// The id and persistent options of the tool when the press under way began, which a dropped
+    /// press puts back ([`Session::drop_tool_press`]).
+    pub(crate) press_options: Option<(String, serde_json::Map<String, serde_json::Value>)>,
+    /// An option of the active tool was set during the press under way, which stored all of its
+    /// options, so a dropped press stores the options it puts back.
+    pub(crate) press_options_stored: bool,
+    /// The engine saves the selection and active layer before a Type press and restores them if it drops.
+    pub(crate) press_type_selection: Option<(Selection, Option<NodeId>)>,
+    /// The freeform gradient point selected once the tool took the press under way, which a
+    /// dropped press selects again, with changes made by outside commands during the press
+    /// ([`Session::drop_tool_press`]).
+    pub(crate) press_point: Option<Option<(usize, cmd::gradient::StopOwner)>>,
+    /// The last press took a dialog's live preview off the document
+    /// ([`Session::leave_dialog_preview`]). The marker lasts through release and a pending edit,
+    /// so an interaction the gesture begins, typing at the caret it placed included, is marked
+    /// [`crate::Interaction::over_dialog_preview`]. Choosing another tool clears it.
+    pub(crate) press_left_dialog_preview: bool,
     /// A guide being dragged out of a ruler ([`Session::ruler_guide`]).
     pub(crate) ruler_guide: Option<vectorcraft_tools::rulerguide::NewGuide>,
+    /// The rulers' origin being dragged out of their corner ([`Session::ruler_origin_drag`]).
+    pub(crate) ruler_origin: Option<vectorcraft_tools::rulerguide::OriginDrag>,
+    /// Which selected type overflows its frame, for the ports every tool but the Type tools shows.
+    pub(crate) port_marks: vectorcraft_tools::text::PortMarks,
     /// The last search for the files of missing fonts (`text.findFontFiles`), until another
     /// starts; dropping it stops it.
     pub(crate) font_search: Option<cmd::fontfiles::FontSearch>,
+    /// Open documents whose Type selection ended during font reflow before a caller could report it.
+    font_reflow_selection_lost: std::collections::HashSet<u64>,
+    /// The last search for the files of linked images and placed documents (`links.findFiles`),
+    /// until another starts; dropping it stops it.
+    pub(crate) link_search: Option<cmd::linkfiles::LinkSearch>,
     /// Where folder searches may go; `None`: this computer's rules ([`cmd::findfiles::Rules`]).
     /// Tests set it.
     pub search_rules: Option<cmd::findfiles::Rules>,
+    /// Canvas feedback cached for the pending deferred preview ([`Session::overlays`],
+    /// [`Session::deferred_transform_box`]); cleared when the preview params change or the
+    /// interaction ends.
+    pub(crate) deferred_overlay_cache: Option<tooling::DeferredFeedback>,
     /// The walker threads a folder search starts; `None`: [`cmd::findfiles::threads`]. Tests set
     /// it.
     pub search_threads: Option<usize>,
@@ -902,6 +704,23 @@ pub struct Session {
     pub link_stamps: std::collections::HashMap<(u64, String), link_watch::Stamp>,
     /// The stamps being taken on a worker thread ([`Session::start_link_scan`]).
     pub link_scan: Option<link_watch::LinkScan>,
+    /// Result of the last desktop DCS plate content check.
+    pub(crate) plate_scan: Option<link_watch::PlateScan>,
+    /// The Links panel asks for plate content checks while it is being shown.
+    pub(crate) plate_scan_requested: bool,
+    /// Recovered print artwork retained between desktop Preflight panel refreshes.
+    pub(crate) preflight_print_art: cmd::print::PreviewArtCache,
+    /// The Global Edit Options Start Global Edit matches with (`select.globalEditOptions`); not
+    /// saved.
+    pub global_edit_options: cmd::globaledit::Options,
+    /// The attribute Select Similar Objects selects by (`select.similar`), one of
+    /// [`cmd::SIMILAR`]; not saved.
+    pub select_similar: &'static str,
+    /// Set while [`Session::tool_typed_text`] passes keyboard input to the active tool
+    /// ([`vectorcraft_tools::ToolContext::typed_from_keyboard`]).
+    keyboard_text: bool,
+    /// The messages `app.toast` and [`Session::toast`] queued for the app to show; not saved.
+    pub(crate) toasts: cmd::toast::Queue,
 }
 
 impl Default for Session {
@@ -910,803 +729,64 @@ impl Default for Session {
     }
 }
 
-impl Session {
-    pub fn new() -> Self {
-        // Placed documents are read by the native format's loader.
-        vectorcraft_doc::placed_document::set_loader(cmd::place::document::read_document);
-        vectorcraft_doc::placed_document::set_file_reader(cmd::place::document::read_file_again);
-        Self {
-            docs: vec![],
-            active: None,
-            prefs: Prefs::default(),
-            paint: PaintDefaults::default(),
-            fill_active: true,
-            clipboard: Clipboard::default(),
-            journal: vec![],
-            tool: vectorcraft_tools::create("selection"),
-            lender: None,
-            last_selection_tool: None,
-            last_view: ViewInfo::default(),
-            depth: 0,
-            tool_panic: None,
-            draw_mode: DrawMode::Normal,
-            draw_inside: None,
-            untitled_counter: 0,
-            menu: Default::default(),
-            gradient_stop: None,
-            active_appearance_item: None,
-            last_solid: Color::WHITE,
-            last_gradient: GradientPaint::new(Default::default()),
-            recent_colors: vec![],
-            pending_paint: None,
-            swatch_libraries: Default::default(),
-            freeform_point: None,
-            style_libraries: Default::default(),
-            libraries: Default::default(),
-            recent_urls: vec![],
-            ui_language: None,
-            journal_note: Default::default(),
-            note_depth: 1,
-            batch_stash: None,
-            recovery: Default::default(),
-            in_tool_actions: false,
-            envelope_defaults: None,
-            liquify_stroke: None,
-            plane_widget_press: false,
-            ruler_guide: None,
-            font_search: None,
-            search_rules: None,
-            search_threads: None,
-            link_stamps: Default::default(),
-            link_scan: None,
-        }
-    }
+/// Held by the tests that add fonts to the shared [`vectorcraft_text::FontDb::global`] for as long
+/// as they run: adding a font clears the database's caches, which would change how another such
+/// test's type resolves between its layout and its export.
+#[cfg(test)]
+pub(crate) fn adding_fonts() -> std::sync::MutexGuard<'static, ()> {
+    static FONTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    FONTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
-    pub fn documents(&self) -> &[DocState] {
-        &self.docs
-    }
-    /// The open document with [`DocState::uid`] `uid` (it may have closed since it was looked up).
-    pub fn document_mut(&mut self, uid: u64) -> Option<&mut DocState> {
-        self.docs.iter_mut().find(|d| d.uid == uid)
-    }
-    pub fn active_index(&self) -> Option<usize> {
-        self.active
-    }
-    pub fn active(&self) -> Option<&DocState> {
-        self.active.and_then(|i| self.docs.get(i))
-    }
-    pub fn active_mut(&mut self) -> Option<&mut DocState> {
-        self.active.and_then(|i| self.docs.get_mut(i))
-    }
-    pub fn doc(&self) -> Result<&DocState> {
-        self.active().ok_or(EngineError::NoDocument)
-    }
-    pub fn doc_mut(&mut self) -> Result<&mut DocState> {
-        self.active_mut().ok_or(EngineError::NoDocument)
-    }
-    /// Finish the tool's pending work in the current document and give it fresh state, so nothing
-    /// (e.g. uncommitted typing) leaks into the document we are switching to.
-    fn reset_tool_for_doc_switch(&mut self) {
-        if self.active.is_none() {
-            return;
-        }
-        let view = self.last_view;
-        // The switch goes on whatever the lent tool's last actions did, as for the deactivation.
-        let _ = self.give_back_tool(view);
-        let acts = self.with_tool_cx(view, |t, cx| t.deactivate(cx));
-        let _ = self.apply_actions(acts);
-        // A batch leaves its interaction open in the document it leaves, to keep or roll back with
-        // the rest of the batch; anything else in progress (a drag) is cancelled.
-        if self.batch_stash.is_none() {
-            let _ = self.cancel_interaction();
-        }
-        self.keep_tool_settings();
-        self.tool = self.make_tool(self.tool.id());
-    }
-    pub fn set_active(&mut self, index: usize) -> bool {
-        if index < self.docs.len() {
-            if self.active != Some(index) {
-                self.reset_tool_for_doc_switch();
-            }
-            self.active = Some(index);
-            true
-        } else {
-            false
-        }
-    }
-    /// The name [`Session::next_untitled`] gives next (New Document's Name field).
-    pub fn peek_untitled(&self) -> String {
-        format!("Untitled-{}", self.untitled_counter + 1)
-    }
-    pub fn next_untitled(&mut self) -> String {
-        self.untitled_counter += 1;
-        format!("Untitled-{}", self.untitled_counter)
-    }
-    /// Text layout bounds are a cache (not saved): compute them for a document just read, or
-    /// selection boxes and hit testing would use the rough estimate until each text is edited.
-    fn refresh_text_bounds(doc: &mut Document) {
-        // Inline graphics in text take their size from their symbols' art (not saved either).
-        doc.resolve_inline_art();
-        let mut texts = vec![];
-        doc.walk(|n| {
-            if matches!(n.kind, NodeKind::Text(_)) {
-                texts.push(n.id);
-            }
-        });
-        for id in texts {
-            if let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind)
-                && t.cached_bounds.is_none()
-            {
-                cmd::typecmd::refresh_bounds(t);
-            }
-        }
-    }
-    /// Add a document and make it active.
-    pub fn add_document(&mut self, mut doc: Document, path: Option<String>) -> usize {
-        Self::refresh_text_bounds(&mut doc);
-        // Guides from files saved before guides had layers go on a layer.
-        doc.adopt_guides();
-        self.reset_tool_for_doc_switch();
-        let mut st = DocState::new(doc, path);
-        st.history.limit = self.prefs.history_states as usize;
-        self.docs.push(st);
-        let i = self.docs.len() - 1;
-        self.active = Some(i);
-        i
-    }
-    /// Replace the document in tab `index` (File → Revert): new content, cleared history and
-    /// selection, saved state. The tab keeps its place, path, format and view.
-    pub fn replace_document(&mut self, index: usize, mut doc: Document) -> bool {
-        if index >= self.docs.len() {
-            return false;
-        }
-        Self::refresh_text_bounds(&mut doc);
-        doc.adopt_guides();
-        if self.active == Some(index) {
-            // Pending tool work (typing, a drag) belongs to the content being thrown away.
-            self.reset_tool_for_doc_switch();
-        }
-        let old = &self.docs[index];
-        let mut st = DocState::new(doc, old.path.clone());
-        st.history.limit = old.history.limit;
-        // Same open document (caches keyed by uid stay valid); a new revision redraws it.
-        st.uid = old.uid;
-        st.revision = old.revision + 1;
-        st.format = old.format;
-        st.file_fingerprint = old.file_fingerprint;
-        st.save_options = old.save_options.clone();
-        st.converted = old.converted;
-        st.imported_from = old.imported_from.clone();
-        st.import_losses = old.import_losses.clone();
-        st.view = old.view.clone();
-        st.layers_open = old.layers_open.clone();
-        let old = std::mem::replace(&mut self.docs[index], st);
-        if let Some(stash) = &mut self.batch_stash {
-            stash.push(old);
-        }
-        true
-    }
-    pub fn close_document(&mut self, index: usize) -> bool {
-        if index >= self.docs.len() {
-            return false;
-        }
-        self.reset_tool_for_doc_switch();
-        // Closed (saved or discarded): nothing left to recover.
-        let uid = self.docs[index].uid;
-        cmd::recovery::forget(self, uid);
-        let old = self.docs.remove(index);
-        if let Some(stash) = &mut self.batch_stash {
-            stash.push(old);
-        }
-        self.active = if self.docs.is_empty() { None } else { Some(index.min(self.docs.len() - 1)) };
-        true
-    }
-
-    /// Execute a command by id. This is THE entry point for every frontend.
-    pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
-        let spec = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;
-        // Clear's menu needs a selection; an agent supplying explicit targets only needs a
-        // document. The command validates those targets before making any edit.
-        let enabled = if id == "edit.clear" && params.get("ids").is_some() { cmd::has_doc(self) } else { (spec.enabled)(self) };
-        if let Err(why) = enabled {
-            return Err(EngineError::Disabled(id.to_string(), why));
-        }
-        // Only top-level commands are journaled (commands that call other commands would otherwise
-        // be recorded twice and replay differently).
-        if self.depth == 0 {
-            self.journal_note.clear();
-            self.note_depth = 1;
-            self.batch_stash = None;
-        }
-        let r = if self.depth == 0 { self.run_guarded(id, |s| (spec.run)(s, params)) } else { self.run_nested(|s| (spec.run)(s, params)) };
-        let r = r?;
-        if self.depth == 0 {
-            self.inherit_new_art();
-        }
-        if spec.journal && self.depth == 0 && self.active().is_none_or(|d| d.interaction.is_none()) {
-            let p = self.noted(params);
-            self.journal.push((id.to_string(), p));
-        }
-        if self.depth == 0 {
-            self.after_command();
-        }
-        Ok(r)
-    }
-
-    /// Is the interface in Japanese? Then new type starts with em box top-to-top leading and em
-    /// box centre character alignment (#432).
-    pub fn japanese_interface(&self) -> bool {
-        self.ui_language.as_deref().unwrap_or(&self.prefs.interface_language).eq_ignore_ascii_case("ja")
-    }
-
-    /// Record `key: value` in the running top-level command's journal entry (or its interaction's
-    /// preview, or its step in a batch) unless its params give `key`: a value it resolved from the
-    /// preferences or the clock.
-    pub fn note_journal(&mut self, key: &str, value: Value) {
-        if self.depth == self.note_depth {
-            self.journal_note.insert(key.to_string(), value);
-        }
-    }
-
-    /// Run `id` as a step of the running command, which journals its steps (`command.batch`):
-    /// → the step's result and its params with what it noted ([`Session::note_journal`]), for the
-    /// step in the running command's journal entry.
-    pub(crate) fn execute_step(&mut self, id: &str, params: &Value) -> Result<(Value, Value)> {
-        let outer = (std::mem::take(&mut self.journal_note), self.note_depth);
-        self.note_depth = self.depth + 1;
-        let r = self.execute(id, params);
-        let noted = self.noted(params);
-        (self.journal_note, self.note_depth) = outer;
-        Ok((r?, noted))
-    }
-
-    /// The journal from entry `start` on, as an action records it: without the params that only
-    /// pin a replay to the original run ([`REPLAY_ONLY`]), so playing the action later acts now.
-    pub fn journal_for_action(&self, start: usize) -> Vec<(String, Value)> {
-        self.journal
-            .iter()
-            .skip(start)
-            .cloned()
-            .map(|(id, mut p)| {
-                strip_replay_only(&id, &mut p);
-                (id, p)
-            })
-            .collect()
-    }
-
-    /// `params` with the noted values added (see [`Session::note_journal`]).
-    fn noted(&mut self, params: &Value) -> Value {
-        let mut note = std::mem::take(&mut self.journal_note);
-        match params {
-            // The params' own values win.
-            Value::Object(m) if !note.is_empty() => {
-                note.extend(m.clone());
-                Value::Object(note)
-            }
-            Value::Null if !note.is_empty() => Value::Object(note),
-            _ => params.clone(),
-        }
-    }
-
-    fn run_nested(&mut self, f: impl FnOnce(&mut Self) -> Result<Value>) -> Result<Value> {
-        self.depth += 1;
-        let r = f(self);
-        self.depth -= 1;
-        r
-    }
-
-    /// A top-level command: a panic (a bug) becomes [`EngineError::Internal`] and the active
-    /// document goes back to how it was before the command, instead of crashing the frontend.
-    fn run_guarded(&mut self, id: &str, f: impl FnOnce(&mut Self) -> Result<Value>) -> Result<Value> {
-        let snapshot = self.active().map(|d| (d.uid, d.doc.clone(), d.selection.clone(), d.interaction.clone()));
-        let active = self.active;
-        match guard::catch_panic(|| self.run_nested(f)) {
-            Ok(r) => r,
-            Err(msg) => {
-                self.depth = 0;
-                self.journal_note.clear();
-                if let Some((uid, doc, selection, interaction)) = snapshot
-                    && let Some(st) = self.docs.iter_mut().find(|d| d.uid == uid)
-                {
-                    st.doc = doc;
-                    st.selection = selection;
-                    st.interaction = interaction;
-                    st.revision += 1;
-                }
-                if active.is_some_and(|i| i < self.docs.len()) {
-                    self.active = active;
-                }
-                Err(EngineError::Internal { cmd: id.to_string(), msg })
-            }
-        }
-    }
-
-    /// Run `f` on a mutable copy of the active document. Outside an interaction this records one
-    /// undo step labelled `label`; inside one it just mutates (the interaction commits later).
-    pub fn edit<T>(&mut self, label: &str, f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>) -> Result<T> {
-        let st = self.doc_mut()?;
-        let before = st.doc.clone();
-        let before_sel = st.selection.clone();
-        let doc = Arc::make_mut(&mut st.doc);
-        let result = match f(doc, &mut st.selection) {
-            Ok(v) => match cmd::shaper::refresh(&before, Arc::make_mut(&mut st.doc)) {
-                Err(e) => Err(e),
-                Ok(()) => {
-                    // Inline graphics in text follow their symbols.
-                    cmd::inline::refresh(&before, Arc::make_mut(&mut st.doc));
-                    // Text Wrap: area type follows its wrap objects; then threads re-flow.
-                    cmd::textwrap::refresh(Arc::make_mut(&mut st.doc));
-                    // Opacity-mask editing: the mask follows its art on the editing layer.
-                    if st.doc.mask_edit.is_some() {
-                        cmd::maskedit::sync(Arc::make_mut(&mut st.doc));
-                    }
-                    // Threaded text re-flows when any of its frames changed.
-                    if !st.doc.text_threads.is_empty() {
-                        cmd::threads::reflow(&before, Arc::make_mut(&mut st.doc));
-                    }
-                    // Asset Export: assets let go of deleted art.
-                    if !st.doc.assets.is_empty() {
-                        Arc::make_mut(&mut st.doc).prune_assets();
-                    }
-                    // Variables: bindings let go of deleted art.
-                    if !st.doc.variables.bindings.is_empty() {
-                        Arc::make_mut(&mut st.doc).prune_variable_bindings();
-                    }
-                    if doc_sane(&st.doc, &st.selection) {
-                        Ok(v)
-                    } else {
-                        Err(EngineError::Other("result would exceed the canvas (coordinates out of range)".into()))
-                    }
-                }
-            },
-            Err(e) => Err(e),
-        };
-        match result {
-            Ok(v) => {
-                st.selection.prune(&st.doc);
-                st.revision += 1;
-                if st.interaction.is_none() {
-                    st.push_undo(HistoryEntry { label: label.to_string(), doc: before, selection: before_sel });
-                }
-                Ok(v)
-            }
-            Err(e) => {
-                st.doc = before;
-                st.selection = before_sel;
-                Err(e)
-            }
-        }
-    }
-
-    /// Change only the selection (not an undo step).
-    pub fn select(&mut self, f: impl FnOnce(&Document, &mut Selection)) -> Result<()> {
-        self.active_appearance_item = None;
-        let st = self.doc_mut()?;
-        let before = st.selection.objects.clone();
-        f(&st.doc, &mut st.selection);
-        st.selection.prune(&st.doc);
-        // Selecting art makes its layer (or sublayer) the current one, as in the Layers panel of
-        // the reference app: new art then goes beside it.
-        if st.selection.objects != before
-            && let Some(layer) = st.selection.objects.last().and_then(|id| st.doc.layer_containing(*id)).filter(|l| st.doc.is_editable(*l))
-            && st.active_layer != Some(layer)
-        {
-            st.active_layer = Some(layer);
-            st.layer_rows.clear();
-        }
-        st.revision += 1;
-        // Puppet Warp pins belong to the art they were placed on: another selection starts afresh.
-        if st.doc.puppet.as_ref().is_some_and(|p| p.ids != st.selection.objects) {
-            cmd::distortcmds::drop_puppet_pins(st);
-        }
-        Ok(())
-    }
-
-    // ---------- interactions (live drags) ----------
-
-    pub fn begin_interaction(&mut self, label: &str) -> Result<()> {
-        let st = self.doc_mut()?;
-        if st.interaction.is_some() {
-            return Ok(());
-        }
-        st.interaction = Some(Interaction {
-            label: label.to_string(),
-            doc: st.doc.clone(),
-            selection: st.selection.clone(),
-            preview: None,
-            active_layer: st.active_layer,
-            layer_rows: st.layer_rows.clone(),
-            variables_highlight: st.variables_highlight.clone(),
-            isolation: st.isolation,
-            perspective_again: None,
-        });
-        Ok(())
-    }
-
-    /// Re-apply `cmd` on top of the interaction snapshot (replacing the previous preview).
-    pub fn preview(&mut self, cmd: &str, params: &Value) -> Result<Value> {
-        {
-            let st = self.doc_mut()?;
-            let Some(it) = &st.interaction else { return Err(EngineError::Other("no interaction in progress".into())) };
-            // Undoing the previous preview counts as a change, so views redraw even when the command
-            // below returns without an edit.
-            if !Arc::ptr_eq(&st.doc, &it.doc) || st.selection != it.selection {
-                st.revision += 1;
-            }
-            st.doc = it.doc.clone();
-            st.selection = it.selection.clone();
-        }
-        let rw = cmd::distortcmds::perspective_rewrite(self, cmd, params);
-        let (cmd, params) = rw.as_ref().map_or((cmd, params), |(c, p)| (c.as_str(), p));
-        let r = self.execute(cmd, params);
-        let params = self.noted(params);
-        let st = self.doc_mut()?;
-        if let Some(it) = &mut st.interaction {
-            it.preview = Some((cmd.to_string(), params));
-        }
-        r
-    }
-
-    pub fn commit_interaction(&mut self) -> Result<()> {
-        self.remember_pending_paint();
-        let st = self.doc_mut()?;
-        let Some(mut it) = st.interaction.take() else { return Ok(()) };
-        let Some(preview) = it.preview.take() else { return Ok(()) };
-        let perspective_again = it.perspective_again.take();
-        st.keep_interaction(it);
-        if preview.0 == "object.transform" {
-            let m = cmd::matrix_param(&preview.1, "matrix");
-            let copy = preview.1.get("copy").and_then(Value::as_bool).unwrap_or(false);
-            if let Some(m) = m {
-                st.last_transform = Some((m, copy));
-                st.last_perspective = None;
-            }
-        }
-        if perspective_again.is_some() {
-            st.last_perspective = perspective_again;
-        }
-        self.journal.push(preview);
-        Ok(())
-    }
-
-    /// Remember the paint a live preview applied (as its interaction is kept).
-    pub(crate) fn remember_pending_paint(&mut self) {
-        if let Some(p) = self.pending_paint.take() {
-            self.remember_paint_now(&p);
-        }
-    }
-
-    pub fn cancel_interaction(&mut self) -> Result<()> {
-        self.pending_paint = None;
-        self.doc_mut()?.undo_interaction();
-        Ok(())
-    }
-
-    pub fn in_interaction(&self) -> bool {
-        self.active().is_some_and(|d| d.interaction.is_some())
-    }
-
-    // ---------- undo groups (scrubbed numeric fields) ----------
-
-    /// Open an undo group in the active document: until [`Session::end_undo_group`], the edits
-    /// made there (commands, committed interactions) are one undo step. A scrubbed numeric field
-    /// applies each value it passes as its own command, as a typed value is applied; the drag is
-    /// one step.
-    pub fn begin_undo_group(&mut self) {
-        let journal = self.journal.len();
-        if let Some(st) = self.active_mut()
-            && st.undo_group.is_none()
-        {
-            st.undo_group = Some(UndoGroup { first: None, journal });
-        }
-    }
-
-    /// Close the open undo groups: their edits stay one undo step or, `cancel`led (Escape), are
-    /// undone and dropped from the journal.
-    pub fn end_undo_group(&mut self, cancel: bool) {
-        let mut journal = None;
-        for st in &mut self.docs {
-            let Some(g) = st.undo_group.take() else { continue };
-            // Only while the group's step is still the newest one.
-            if cancel
-                && let Some(first) = g.first
-                && st.history.undo.last().is_some_and(|e| Arc::ptr_eq(&e.doc, &first))
-                && let Some(e) = st.history.undo.pop()
-            {
-                st.doc = e.doc;
-                st.selection = e.selection;
-                st.revision += 1;
-                journal = Some(g.journal);
-            }
-        }
-        if let Some(len) = journal {
-            self.journal.truncate(len);
-        }
-    }
-
-    /// Commands with enablement (for menus, palette, MCP `list_commands`).
-    pub fn commands(&self) -> Vec<CommandInfo> {
-        command_specs().iter().map(|c| c.info(self)).collect()
-    }
+/// Whether the tests that run every command with `{}` run command `id`. `plugin.clearCache` is
+/// left out: without an id it empties the cache of every plug-in installed in the process, which
+/// includes the caches that the plug-in storage tests check while they run.
+/// `tests/plugin_clear_cache.rs` runs it with `{}` in a test binary of its own.
+#[cfg(test)]
+pub(crate) fn runs_with_empty_params(id: &str) -> bool {
+    id != "plugin.clearCache"
 }
 
 #[cfg(test)]
+use tests::{
+    adjust as tests_adjust, clip as tests_clip, colormgmt as tests_colormgmt, expand as tests_expand, large_edits as tests_large_edits,
+    links as tests_links, linkspanel as tests_linkspanel, menucmds as tests_menucmds, outlinestroke as tests_outlinestroke,
+    persp_select as tests_persp_select, textimport as tests_textimport, typeclip as tests_typeclip,
+};
+
+mod command_sets;
+mod doc_state;
+mod error;
+mod history;
+mod interaction;
+mod prefs;
+mod sanity;
+pub mod script;
+mod session;
+
+#[cfg(test)]
+pub(crate) use command_sets::SELECTS_GIVEN_IDS;
+#[cfg(test)]
+use command_sets::given_ids;
+pub use command_sets::{
+    DRAWS_NEW_ART, DRAWS_SHAPE, FIT_ACTIVE_ARTBOARD, ON_ACTIVE_ARTBOARD, journaled_file_query, refreshes_fonts, waits_for_plugin_loads,
+    waits_for_tool_edit,
+};
+pub use doc_state::{DocState, LastSelectionCommand, LayersReveal, Moved, OpenRows, RecalledSelection, WindowView};
+pub use error::{EngineError, READ_ONLY_LOCATION, Result, SCRIPT_BUSY};
+#[cfg(test)]
+use history::history_budget_for;
+pub use history::{
+    BOOKMARK_THUMBNAIL_BYTES, BOOKMARK_THUMBNAIL_SIDE, Bookmark, History, HistoryEntry, NamedStep, SUBJECT_NAME_CHARS, StepSubject,
+    default_history_budget,
+};
+pub(crate) use interaction::{HeldInteraction, PreviewCopies};
+pub use interaction::{Interaction, LastTransform, UndoGroup, UndoScope};
+pub use prefs::{
+    CONVERT_TO_ARTBOARDS_OFFSET_RANGE, ConfinedFolder, DrawMode, KEY_HOLD_DELAY, KEY_HOLD_DELAY_RANGE, PluginBudget, Prefs, ScriptPreference,
+};
+pub use sanity::TOO_DEEP;
+pub(crate) use sanity::{deselect_hidden, is_guide_path};
+pub(crate) use vectorcraft_doc::canvas::coord_limit;
+#[cfg(test)]
 mod tests;
-#[cfg(test)]
-mod tests_adjust;
-#[cfg(test)]
-mod tests_appearance;
-#[cfg(test)]
-mod tests_areafit;
-#[cfg(test)]
-mod tests_assets;
-#[cfg(test)]
-mod tests_attributes;
-#[cfg(test)]
-mod tests_bboxrotate;
-#[cfg(test)]
-mod tests_blendfidelity;
-#[cfg(test)]
-mod tests_blendopts;
-#[cfg(test)]
-mod tests_blendspine;
-#[cfg(test)]
-mod tests_brushsym;
-#[cfg(test)]
-mod tests_build;
-#[cfg(test)]
-mod tests_charstroke;
-#[cfg(test)]
-mod tests_clip;
-#[cfg(test)]
-mod tests_clipboard;
-#[cfg(test)]
-mod tests_clipflavours;
-#[cfg(test)]
-mod tests_clippaint;
-#[cfg(test)]
-mod tests_cmdsplit;
-#[cfg(test)]
-mod tests_cmykflatten;
-#[cfg(test)]
-mod tests_colorguide;
-#[cfg(test)]
-mod tests_colorguidelib;
-#[cfg(test)]
-mod tests_colormgmt;
-#[cfg(test)]
-mod tests_colorthemes;
-#[cfg(test)]
-mod tests_containers;
-#[cfg(test)]
-mod tests_css;
-#[cfg(test)]
-mod tests_cut;
-#[cfg(test)]
-mod tests_dashalign;
-#[cfg(test)]
-mod tests_distort;
-#[cfg(test)]
-mod tests_docsetup;
-#[cfg(test)]
-mod tests_draw2;
-#[cfg(test)]
-mod tests_editcolors;
-#[cfg(test)]
-mod tests_effectedit;
-#[cfg(test)]
-mod tests_emptytype;
-#[cfg(test)]
-mod tests_envelope;
-#[cfg(test)]
-mod tests_envelope_distort;
-#[cfg(test)]
-mod tests_envelope_edit;
-#[cfg(test)]
-mod tests_expand;
-#[cfg(test)]
-mod tests_eyedropper;
-#[cfg(test)]
-mod tests_file;
-#[cfg(test)]
-mod tests_fileinfo;
-#[cfg(test)]
-mod tests_flatpresets;
-#[cfg(test)]
-mod tests_flatpreview;
-#[cfg(test)]
-mod tests_flatten;
-#[cfg(test)]
-mod tests_focal;
-#[cfg(test)]
-mod tests_fontfiles;
-#[cfg(test)]
-mod tests_fontlist;
-#[cfg(test)]
-mod tests_freeform;
-#[cfg(test)]
-mod tests_gradient;
-#[cfg(test)]
-mod tests_gradpanel;
-#[cfg(test)]
-mod tests_halftone;
-#[cfg(test)]
-mod tests_inline;
-#[cfg(test)]
-mod tests_journal;
-#[cfg(test)]
-mod tests_knockout;
-#[cfg(test)]
-mod tests_labspots;
-#[cfg(test)]
-mod tests_layerclip;
-#[cfg(test)]
-mod tests_layers;
-#[cfg(test)]
-mod tests_library;
-#[cfg(test)]
-mod tests_linked_stops;
-#[cfg(test)]
-mod tests_links;
-#[cfg(test)]
-mod tests_linkspanel;
-#[cfg(test)]
-mod tests_linkwatch;
-#[cfg(test)]
-mod tests_liquify;
-#[cfg(test)]
-mod tests_live;
-#[cfg(test)]
-mod tests_livecorners;
-#[cfg(test)]
-mod tests_maskview;
-#[cfg(test)]
-mod tests_menucmds;
-#[cfg(test)]
-mod tests_nativefile;
-#[cfg(test)]
-mod tests_newart;
-#[cfg(test)]
-mod tests_newdoc;
-#[cfg(test)]
-mod tests_objexpand;
-#[cfg(test)]
-mod tests_opacitymask;
-#[cfg(test)]
-mod tests_outlinestroke;
-#[cfg(test)]
-mod tests_overprint;
-#[cfg(test)]
-mod tests_package;
-#[cfg(test)]
-mod tests_paintproxy;
-#[cfg(test)]
-mod tests_panelcmds;
-#[cfg(test)]
-mod tests_paragraphs;
-#[cfg(test)]
-mod tests_pathops;
-#[cfg(test)]
-mod tests_pathtype;
-#[cfg(test)]
-mod tests_pattern;
-#[cfg(test)]
-mod tests_pdffidelity;
-#[cfg(test)]
-mod tests_pdfmarks;
-#[cfg(test)]
-mod tests_pdfpresets;
-#[cfg(test)]
-mod tests_pdfraster;
-#[cfg(test)]
-mod tests_persp_planes;
-#[cfg(test)]
-mod tests_persp_select;
-#[cfg(test)]
-mod tests_persp_text;
-#[cfg(test)]
-mod tests_perspgrid;
-#[cfg(test)]
-mod tests_place;
-#[cfg(test)]
-mod tests_placed_document;
-#[cfg(test)]
-mod tests_plugins;
-#[cfg(test)]
-mod tests_prefs;
-#[cfg(test)]
-mod tests_previewbounds;
-#[cfg(test)]
-mod tests_print;
-#[cfg(test)]
-mod tests_printadvanced;
-#[cfg(test)]
-mod tests_printpresets;
-#[cfg(test)]
-mod tests_printpreview;
-#[cfg(test)]
-mod tests_printps;
-#[cfg(test)]
-mod tests_printtiling;
-#[cfg(test)]
-mod tests_proxyitems;
-#[cfg(test)]
-mod tests_puppetwarp;
-#[cfg(test)]
-mod tests_rasterfilters;
-#[cfg(test)]
-mod tests_rastersettings;
-#[cfg(test)]
-mod tests_recolor;
-#[cfg(test)]
-mod tests_recovery;
-#[cfg(test)]
-mod tests_reflecthit;
-#[cfg(test)]
-mod tests_registration;
-#[cfg(test)]
-mod tests_save;
-#[cfg(test)]
-mod tests_saveoptions;
-#[cfg(test)]
-mod tests_scalestrokes;
-#[cfg(test)]
-mod tests_shaper;
-#[cfg(test)]
-mod tests_slices;
-#[cfg(test)]
-mod tests_smartguides;
-#[cfg(test)]
-mod tests_strokegeom;
-#[cfg(test)]
-mod tests_strokegradient;
-#[cfg(test)]
-mod tests_strokereach;
-#[cfg(test)]
-mod tests_strokeux;
-#[cfg(test)]
-mod tests_stylelib;
-#[cfg(test)]
-mod tests_stylepanel;
-#[cfg(test)]
-mod tests_styles;
-#[cfg(test)]
-mod tests_swatchcmds;
-#[cfg(test)]
-mod tests_swatches;
-#[cfg(test)]
-mod tests_swatchlib;
-#[cfg(test)]
-mod tests_targeting;
-#[cfg(test)]
-mod tests_textcombos;
-#[cfg(test)]
-mod tests_textedit;
-#[cfg(test)]
-mod tests_textimport;
-#[cfg(test)]
-mod tests_tileedge;
-#[cfg(test)]
-mod tests_tints;
-#[cfg(test)]
-mod tests_toolsettings;
-#[cfg(test)]
-mod tests_transparencygrid;
-#[cfg(test)]
-mod tests_typearea;
-#[cfg(test)]
-mod tests_typescale;
-#[cfg(test)]
-mod tests_units;
-#[cfg(test)]
-mod tests_variables;
-#[cfg(test)]
-mod tests_webexport;
-#[cfg(test)]
-mod tests_widthpoints;
-#[cfg(test)]
-mod tests_widthprofiles;
-#[cfg(test)]
-mod tests_widthtool;
-#[cfg(test)]
-mod tests_xform;

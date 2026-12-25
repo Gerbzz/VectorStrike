@@ -1,0 +1,214 @@
+# vectorcraft-freehand
+
+A bounded Rust reader for Macromedia / Aldus FreeHand drawings (`.fh*`) and FreeHand templates
+(`.ft*`), product versions 8 through 11. It reads the AGD container, the record list and the part
+of the document model listed below, and hands the engine pages and paths in y-down points at 72
+per inch, with every transform composed. It does not write FreeHand files.
+
+## What is imported
+
+| FreeHand | VectorCraft |
+|---|---|
+| Pages (`VMpObj` on the document `pages` list), or the trailer page size when no page is stored | artboards, keeping their relative positions |
+| Layers, back to front. Visibility 3 is shown | layers. Any other visibility is hidden, and still holds its objects. The file has no documented lock bit, so layers are not locked |
+| Groups, including a group whose child list is empty, and their transforms | groups. Transforms are baked into absolute coordinates |
+| Clip groups whose first child is a path or compound path | clip groups |
+| Composite paths | compound paths (even-odd when a child says so). The paths of a composite path inside another join the outer compound path |
+| Paths (cubic nodes, closed, even-odd) | paths |
+| Rectangles, including a corner radius, ovals (full ellipses; version 11 arcs as polylines), polygons and stars | closed paths |
+| Solid fills and strokes, dash patterns | solid paints and dash arrays. Caps stay butt and joins stay miter: the file stores a miter-like number and a 4-byte tail, and neither is a confirmed cap or join |
+| Linear gradients (`TaperedFillX` with a stop list) and radial gradients (`RadialFillX`) | linear and radial gradients, when a shown object uses them |
+| Text blocks (`TextColumn`, `TextInPath`) | text, best effort: string, font name, size, box, orientation, scale and colour |
+| Text on a path (`TFOnPath`), in versions 9 to 11 | type on a path, from the start of the path its property `0x13D1` names, with the same text attributes. The path is taken through the text's own transform |
+| Symbol instances | the symbol's artwork, with the instance matrix |
+| Placed images whose file is stored in the drawing (`ImageImport`) | embedded images, with their size, scale, rotation, skew and reflection. The picture keeps its own colors: a color given to a black-and-white or gray image is left off, with a warning. A photo's orientation tag does not turn it in its box, which is VectorCraft's own rule |
+
+Y-up page space is flipped so each page's top-left is the artboard's origin.
+
+## Not imported
+
+These are skipped or approximated. Each kind is named once in the warnings, with a count.
+
+Files with text effects (`TextEffs`), and FreeHand 8 files with text on a path
+(`PathTextLineInfo`), are refused, because the size of those records is not confirmed.
+So are FreeHand 8 and 9 files with a contour gradient (`ContourFill`, `NewContourFill`).
+Placed images are left out when the drawing only links to them, when they have no size, or when
+they are damaged or in a format VectorCraft does not read. A shape filled with such an image shows
+its own fill. Placed Flash movies (`SwfImport`) are left out. Tile fills are left unfilled. Pattern
+fills and pattern strokes become their solid colour. Procedure (custom) paints and PostScript
+paints become a solid colour. Lens fills become a flat colour (or nothing, for magnify and
+invert). Conic gradients become linear. Contour gradients become radial. Tapered gradients
+without a stop list become linear. A content fill (the `contents` paint, a drawing used as a
+fill) becomes a clip group: the shape clips that drawing, and a stroke on the shape is kept.
+When the referenced art is missing or empty, the shape stays and one warning is recorded. A
+zero id is no paint. Blends, those of groups (`MultiBlend`) included, open as the objects they
+blend. The steps in between are not stored, and are left out with a warning.
+Arrowheads are left off: `ArrowPath` has a known size and is a closed cubic, and the description
+does not say how that art is placed, scaled or rotated onto the stroke. Brushes, envelopes,
+perspective, extrusion, shadows, glows and other filters are not applied. Guides are not drawn.
+Text on a path is laid out again from the start of its path with its baseline on the path, and a
+warning says so. The letter positions the file stores and the other placement properties of
+`TFOnPath` are not used, and letters past the end of the path are hidden. In the one FreeHand 9
+file that was checked, both texts start at the first point of the path, and their letters stand on
+the left of its direction. Several lines of text on one path are joined into one line, with a
+warning. The path itself is not drawn. When the record names no path, names a shape that is not a
+plain path, or names a path with no length, the text is placed at the frame the record stores,
+and a missing left or top counts as 0. A record with neither a left nor a top is placed at the
+top left of the first page. Both cases give a warning.
+`PathTextLineInfo`, stored for text on a path, is skipped in versions 9 to 11. The record is 46
+bytes in the FreeHand 9, 10 and MX files that were checked.
+A file whose layers cannot be found opens with empty pages and a warning.
+Records that no layer reaches (unused swatches, a symbol master that is never instanced) are
+not drawn. Sizes that the description does not fix refuse the file instead of guessing.
+
+## Versions
+
+VectorCraft reads FreeHand 8, 9, 10 and 11 (MX). Those are the versions whose record sizes the
+format description fixes: `AGD3` is 8, `AGD4` is 9, `AGD5` is 10 and `AGD6` is 11. FreeHand 10
+and 11 also put `FreeHand10` or `FreeHand11` in the first 24 bytes; when that text and an `AGD`
+digit disagree, the digit chooses the layout. Version 8 stores the record stream raw and uses
+the version-8 sizes (dictionary tail, transforms, block, list padding, colour tails). Versions
+9–11 zlib-compress that stream.
+
+Anything else that is still FreeHand is refused. That covers
+FreeHand 1 (`acf3`), 2 (`FHD2`), 3 (`FH31`), 4 and 5 (`AGD1`), 7 (`AGD2`), the `AGD0` digit, and
+files that begin `ALDUS LZW`. The error names the version and says VectorCraft opens FreeHand 8
+to MX (11). A `FreeHand10` or `FreeHand11` text with no `AGD` header is recognised and reported
+as cut off in the header. The optional `0x1C` chunk wrapper is followed until the `AGD` header.
+When a PICT frame is also present, the engine tries FreeHand first only for a supported
+block with a dictionary and a nonempty record list. If decoding fails within the input
+limit, it tries the PICT frame. Open and Place report the format that actually loaded.
+While acquiring a file, the engine stops at the first excess byte if a supported
+FreeHand block, dictionary or type list is still incomplete. A PICT frame alone
+cannot justify reading the remaining bytes in that case.
+
+## Errors
+
+A file that cannot be opened returns one of these sentences, with no record index and no
+decompressor diagnostic:
+
+* `the FreeHand file is empty`
+* `the FreeHand file is cut off in the header`
+* `not a FreeHand file`
+* `the FreeHand file is cut off in its compressed data`
+* `the FreeHand file's compressed data is damaged`
+* `the FreeHand file is cut off in the dictionary`
+* `the FreeHand file is cut off in the record list`
+* `the FreeHand file is cut off in a record`
+* `the FreeHand file claims more records than can be read`
+* `the FreeHand file claims a dictionary larger than can be read`
+* `the FreeHand file claims more path nodes than can be read`
+* `the FreeHand file claims more list entries than can be read`
+* `a FreeHand record id points past the end of the file`
+* `the FreeHand file decompresses past the safety limit`
+* `the FreeHand file's data block runs past the end of the file`
+* `the FreeHand file is larger than can be read`
+* `the FreeHand file claims more objects than can be read`
+* `the FreeHand file claims more path geometry than can be read`
+* `the FreeHand file claims more entries than can be read`
+* `the FreeHand file has a record whose size is not known`
+* `the FreeHand file has text on a path, which cannot be read from this FreeHand version`
+* `the FreeHand file has text effects, which cannot be read`
+* `the FreeHand file has a contour gradient, which cannot be read from this FreeHand version`
+* `unsupported FreeHand version {n}: VectorCraft opens FreeHand 8 to MX (11); open it in a newer FreeHand and save, or export it as EPS, PDF or AI`
+
+The dictionary count and the list and node counts are 16-bit, so the largest claim they can
+make is 65535. A record count is 32-bit. A record id up to `0xFF00` is a u16. A larger one is a
+negative 32-bit number: `0xFF00` minus the id. Its first word is `0xFFFF` for the ids up to
+`0x1FF00`, `0xFFFE` for the next 65536, and so on. A first word below `0xFFFF` is read that way
+only in a file with enough records to need it. An escaped id that lands
+past the record list is refused. A plain 16-bit slot that is not an id, such as a block field,
+is not.
+
+## Provenance and clean-room
+
+FreeHand has no file-format specification we can use. The initial reader was built from a
+written description of the format. Later FreeHand 8, 9, 10 and MX compatibility adjustments were
+checked by inspecting existing files locally. All fixtures checked into this repository are synthetic.
+
+* **No FreeHand or Adobe software.** FreeHand and Adobe applications were never downloaded,
+  installed, run, scripted or disassembled to develop the reader. The checked-in tests use
+  synthetic files built by the `synth` feature.
+* **A written description, produced in a separate step.** The container and record layout was
+  learned from a written description produced in a separate step from libfreehand (MPL-2.0,
+  LibreOffice/DLP, <https://git.libreoffice.org/libfreehand> at
+  `85ac573dae4dd4569dc4ad2e12b3a4b80fb4a5c2`) and re-described in our own words before this Rust
+  was written. No code was translated or copied.
+* **Checked locally, not committed.** The reader was checked against FreeHand 9 and 10 files and a
+  collection of MX files their owners supplied for local testing. The record sizes of version 8 were
+  checked against one drawing copied as clipboard data. Those files are not in this repository.
+* **Attribute lists in version 8.** `ElemPropLst` and `StylePropLst` start with the number of pairs
+  there is room for, then the number of pairs, as in version 9. The reference leaves the first number
+  out of version 8. It comes from a drawing copied as FreeHand 8 clipboard data, whose 79 records line up
+  only with it. All of that drawing's lists are full. The room left in a list that is not full is
+  skipped, as it is in the other version 8 lists, but no such list was available to check.
+* **Placed images.** The record layout, version 8 included, is in the same reference. It was
+  checked against placed bitmaps in FreeHand 9, 10 and MX files. No version 8 file with a placed
+  image was available to check.
+* **Blends of groups.** The reference gives `MultiBlend` no parent id and does not say what its
+  lists hold. Both come from a FreeHand 9 file with two such blends: the parent is the layer they
+  are on, and the record after each blend lines up only with that id. In those blends and in the
+  69 `NewBlend` records of two more FreeHand 9 files and a FreeHand 10 file, the last two lists
+  repeat the paths of the first and the last object, with the same boxes and paint. No version 8
+  or MX file with a blend was available to check.
+
+## Validation
+
+* Unit tests on the synthetic files, including an empty group, a content fill, a hidden layer,
+  each supported version, each refused version, a symbol that contains itself, and groups nested
+  past the depth cap. The gradient test builds its own MX records with the synthetic
+  drawing helpers. It checks a rotated or reflected group and a mirrored symbol that
+  reuses the group, including an off-centre fill on a non-square rectangle.
+* Property tests of random bytes and of mutations of a synthetic file.
+* `crates/engine/tests/import_fuzz.rs` mutates a synthetic file and checks that whatever opens also
+  renders and exports. A file with groups nested 10_000 deep, and a file with a record cycle,
+  are opened on a 1 MB stack: they open within the depth cap, or the reader refuses them, and
+  neither overflows.
+* `fuzz/` has `cargo-fuzz` targets. `read` feeds arbitrary bytes to `is_freehand` and `read`.
+  `synth` builds a FreeHand 8–11 file from the input (counts, ids, matrices, truncation) and
+  reads it. Build and smoke them from the harness crate (libFuzzer, nightly):
+
+  ```sh
+  cd crates/freehand/fuzz
+  # cargo-fuzz 0.13 does not accept -j. Cap the inner cargo build with CARGO_BUILD_JOBS.
+  CARGO_BUILD_JOBS=6 cargo +nightly fuzz build
+  cargo +nightly fuzz run read -- -max_total_time=60 -rss_limit_mb=2048 -timeout=10
+  cargo +nightly fuzz run synth -- -max_total_time=60 -rss_limit_mb=2048 -timeout=10
+  ```
+
+  Run the seed command from the repository root. `cargo run -p vectorcraft-freehand --features synth --example write_fuzz_seeds -- /path`
+  writes the synthetic fixtures into that directory. Use them in `crates/freehand/fuzz/corpus/read`. The `synth` target takes selector bytes as input.
+
+## Safety limits
+
+Every size is checked before it is allocated (`Limits`): 512 MiB of input, 256 MiB decompressed,
+1_000_000 records, 8_192 dictionary names, 16_000_000 cumulative list and property entries, 8_000_000 path nodes,
+8_000_000 cubic segments of built path geometry, 2_000_000 visits of objects while the drawing is built, strings of at most 1_048_576 bytes. The
+inflated stream is capped before it grows. A large file may pass 256 MiB decompressed, up to 32
+times its compressed size and at most 2 GiB. A file of less than 8 MB may have one node and one
+segment for each of its bytes, or 2_000_000 when that is more. The web build and 32-bit builds
+read at most 64 MiB of input, 256 MiB decompressed, 2_000_000 path nodes and 2_000_000 segments. Memory grows with the bytes that are really there, and
+the pieces of stored pictures are read in place instead of being copied, except in version 8, whose
+stream is not compressed. A child list spends its length from the object
+budget before it is walked, including a zero id and an entry the cycle or depth check then
+skips. Each inherited or nested style visit spends one unit, and attribute lists spend
+their length before traversal. Local text frames, font properties and graphic style pairs
+are decoded once per source record. Each instance keeps its transform and overrides.
+A compound path's children spend the same object budget and the same geometry budget
+as any other path, before their points are allocated. Layer names, gradient stops and dash arrays share an additional attribute byte budget of 256 MiB. The text budget covers expanded text,
+run metadata and storage needed to resolve UTF-16 offsets. A spent budget keeps the runs
+already read. The files of placed images share 256 MiB when they are joined from their pieces, or the
+size of all the pieces stored in the drawing when that is larger. A
+file that several images show is joined once. A picture stored more than once with the same bytes is
+kept once; finding the copies compares at most 2 GiB. An image whose joined file does not fit in memory
+is left out with a warning. The engine decodes each file once, embeds a PNG, JPEG, GIF or WebP file that
+is not turned without copying it, and the images of
+one drawing share an allowance of decoded pixels (`IMAGE_BYTES`). An image past either budget is
+left out with a warning. So is one too large to be drawn at any size, and one that is drawn at a reduced
+size but whose pixels cannot be read.
+Record-graph cycles,
+a symbol whose art contains that symbol, style chains and group nesting stop at 64 levels in
+this crate; the engine then merges anything past its own document depth, the same way it does
+for the other importers. A non-finite coordinate or matrix is left out or replaced with the
+identity, with a warning. Malformed input returns an `Error`. The crate has no panics outside
+tests.

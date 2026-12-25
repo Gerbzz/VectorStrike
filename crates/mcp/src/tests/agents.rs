@@ -1,0 +1,507 @@
+//! Plain `mcp` in front of the open window (`crate::agents`): the window gets the calls only while
+//! agents are allowed and it proves it holds the token; otherwise the closed-app choice applies.
+
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+
+use craft::automation::agents::{AgentSettings, Connection, TOKEN_FILE, WhenAppClosed, write_connection};
+use craft::automation::security::{AuthStep, CHALLENGE_METHOD, ServerHandshake};
+use serde_json::{Value, json};
+
+use super::{TempFolder, WAIT, wait_while_usable};
+use crate::Backend;
+use crate::agents::{FOLDERS_METHOD, LiveBackend, LiveConfig, ReadAgents, Window};
+
+const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+/// A stand-in for the window's control server holding `token`: it authenticates as the shared
+/// server does and answers every request with `{"window": true, "method"}`. The count is of the
+/// requests it got after authentication. It doesn't know `agent.folders`, as a window from before it.
+fn fake_window(token: &'static str) -> (u16, Arc<AtomicUsize>) {
+    fake_window_with_folders(token, None)
+}
+
+/// [`fake_window`], answering `agent.folders` with `folders` when given.
+fn fake_window_with_folders(token: &'static str, folders: Option<Value>) -> (u16, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let served = Arc::new(AtomicUsize::new(0));
+    let count = served.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { return };
+            let count = count.clone();
+            let folders = folders.clone();
+            std::thread::spawn(move || {
+                let mut writer = stream.try_clone().unwrap();
+                let mut handshake = ServerHandshake::new();
+                let mut signed_in = false;
+                for line in BufReader::new(stream).lines() {
+                    let Ok(line) = line else { return };
+                    let reply = if signed_in {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        let req: Value = serde_json::from_str(&line).unwrap();
+                        match (&folders, req["method"] == FOLDERS_METHOD) {
+                            (Some(f), true) => json!({"id": req["id"], "ok": true, "result": f}),
+                            (None, true) => json!({"id": req["id"], "ok": false, "error": format!("unknown method `{FOLDERS_METHOD}`")}),
+                            _ => json!({"id": req["id"], "ok": true, "result": {"window": true, "method": req["method"]}}),
+                        }
+                    } else {
+                        let (reply, step) = handshake.reply(&line, token);
+                        signed_in = matches!(step, AuthStep::Authenticated);
+                        reply
+                    };
+                    if writeln!(writer, "{reply}").is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (port, served)
+}
+
+/// The app's end of one connection from a [`Window`], signed in with [`TOKEN`].
+struct AppEnd {
+    reader: BufReader<TcpStream>,
+    out: TcpStream,
+}
+
+impl AppEnd {
+    /// Takes the next connection on `listener` and answers its sign-in.
+    fn accept(listener: &TcpListener) -> Self {
+        let (out, _) = listener.accept().unwrap();
+        out.set_read_timeout(Some(WAIT)).unwrap();
+        let mut end = Self { reader: BufReader::new(out.try_clone().unwrap()), out };
+        let mut handshake = ServerHandshake::new();
+        loop {
+            let mut line = String::new();
+            assert_ne!(end.reader.read_line(&mut line).unwrap(), 0, "the client left before it signed in");
+            let (reply, step) = handshake.reply(line.trim_end(), TOKEN);
+            writeln!(end.out, "{reply}").unwrap();
+            if matches!(step, AuthStep::Authenticated) {
+                return end;
+            }
+        }
+    }
+
+    /// The next request.
+    fn request(&mut self) -> Value {
+        let mut line = String::new();
+        self.reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    /// Answers `request` with its own params, followed in the same write by `after`.
+    fn answer(&mut self, request: &Value, after: &str) {
+        let reply = json!({"id": request["id"], "ok": true, "result": request["params"]});
+        self.out.write_all(format!("{reply}\n{after}").as_bytes()).unwrap();
+    }
+
+    /// The bytes the client still sends before it closes the connection (or resets it, when it left
+    /// a line unread).
+    fn rest(mut self) -> String {
+        let mut rest = String::new();
+        let _ = self.reader.read_line(&mut rest);
+        rest
+    }
+}
+
+/// An edit with `width`, told apart from another by it.
+fn edit(width: u32) -> Value {
+    json!({"command": "shape.rectangle", "params": {"width": width}})
+}
+
+/// Publishes a window on `port` in the settings folder `dir`, as the app's agents link does, with
+/// [`TOKEN`] in its token file.
+fn publish(dir: &Path, port: u16) {
+    let token_file = dir.join(TOKEN_FILE);
+    std::fs::write(&token_file, TOKEN).unwrap();
+    // The client reads only a token its owner alone can read, as the app writes it.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    write_connection(dir, &Connection::new(port, token_file, "VectorCraft test")).unwrap();
+}
+
+/// A port nothing listens on.
+fn closed_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+fn settings_headless(_: &Path) -> AgentSettings {
+    let mut s = AgentSettings::default();
+    s.when_app_closed = WhenAppClosed::Headless;
+    s
+}
+
+fn settings_error(_: &Path) -> AgentSettings {
+    let mut s = AgentSettings::default();
+    s.when_app_closed = WhenAppClosed::Error;
+    s
+}
+
+fn live(dir: &Path, allowed: fn(bool) -> bool, read_settings: fn(&Path) -> AgentSettings, default_folder: PathBuf) -> LiveBackend {
+    let mut cfg = LiveConfig::new(dir.to_path_buf(), read_settings);
+    cfg.allowed = allowed;
+    cfg.default_folder = Some(default_folder);
+    LiveBackend::new(cfg)
+}
+
+#[test]
+fn plain_mcp_reaches_the_window_while_agents_are_allowed() {
+    let dir = TempFolder::new("agents-window");
+    let (port, served) = fake_window(TOKEN);
+    publish(&dir, port);
+    let mut b = live(&dir, |_| true, settings_headless, dir.file("Agents"));
+    assert!(b.has_ui());
+    let r = b.call("document.inspect", json!({})).unwrap();
+    assert_eq!(r["window"], true, "{r}");
+    assert!(served.load(Ordering::SeqCst) >= 1);
+    // A window without `agent.folders`: the saved agent folders, the default one here.
+    let folders = b.call(FOLDERS_METHOD, json!({})).unwrap();
+    assert_eq!(folders["read_folder"], json!(dir.file("Agents").to_string_lossy()));
+    assert_eq!(folders["write_folder"], folders["read_folder"]);
+}
+
+// #14517: the app closes a connection left idle. The next call goes out once, on a new connection.
+#[test]
+fn a_call_after_the_window_closed_the_connection_runs_once_on_a_new_one() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut window = Window::new(listener.local_addr().unwrap().port(), TOKEN.into());
+    let app = std::thread::spawn(move || {
+        let mut idle = AppEnd::accept(&listener);
+        let first = idle.request();
+        idle.answer(&first, "");
+        drop(idle);
+        let mut next = AppEnd::accept(&listener);
+        let second = next.request();
+        next.answer(&second, "");
+        (first["params"].clone(), second["params"].clone(), next.rest())
+    });
+    assert_eq!(window.call("engine.execute", edit(1)), Ok(edit(1)));
+    wait_while_usable(|| window.is_usable());
+    assert_eq!(window.call("engine.execute", edit(2)), Ok(edit(2)));
+    drop(window);
+    assert_eq!(app.join().unwrap(), (edit(1), edit(2), String::new()));
+}
+
+// A line nobody asked for (an app that says why it closes the connection), whether it came with the
+// last reply or later: nothing more is sent on that connection, and the next call opens a new one.
+#[test]
+fn a_window_connection_with_a_stray_line_is_not_used() {
+    let stray = format!("{}\n", json!({"id": null, "ok": false, "error": "idle"}));
+    for with_the_reply in [true, false] {
+        let stray = stray.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut window = Window::new(listener.local_addr().unwrap().port(), TOKEN.into());
+        let (answered, first_call_done) = mpsc::channel();
+        let app = std::thread::spawn(move || {
+            let mut stale = AppEnd::accept(&listener);
+            let first = stale.request();
+            if with_the_reply {
+                stale.answer(&first, &stray);
+            } else {
+                stale.answer(&first, "");
+                first_call_done.recv_timeout(WAIT).unwrap();
+                stale.out.write_all(stray.as_bytes()).unwrap();
+            }
+            let mut next = AppEnd::accept(&listener);
+            let second = next.request();
+            next.answer(&second, "");
+            (second["params"].clone(), stale.rest())
+        });
+        assert_eq!(window.call("engine.execute", edit(1)), Ok(edit(1)));
+        answered.send(()).unwrap();
+        wait_while_usable(|| window.is_usable());
+        assert_eq!(window.call("engine.execute", edit(2)), Ok(edit(2)), "with the reply: {with_the_reply}");
+        assert_eq!(app.join().unwrap(), (edit(2), String::new()), "with the reply: {with_the_reply}");
+    }
+}
+
+// A connection the app keeps open carries every call: the check before each one opens no other.
+#[test]
+fn calls_share_the_connection_the_window_keeps_open() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut window = Window::new(listener.local_addr().unwrap().port(), TOKEN.into());
+    assert!(!window.is_usable(), "not connected yet");
+    let app = std::thread::spawn(move || {
+        let mut end = AppEnd::accept(&listener);
+        for _ in 0..2 {
+            let request = end.request();
+            end.answer(&request, "");
+        }
+        end
+    });
+    assert_eq!(window.call("engine.execute", edit(1)), Ok(edit(1)));
+    assert!(window.is_usable());
+    assert_eq!(window.call("engine.execute", edit(2)), Ok(edit(2)));
+    drop(window);
+    assert_eq!(app.join().unwrap().rest(), "");
+}
+
+// The app closed the connection and takes no new one: the call says nothing was sent, not that it may
+// have run. (The listener stays, so nothing else can be given its port meanwhile.)
+#[test]
+fn a_call_that_cannot_reconnect_to_the_window_says_nothing_was_sent() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut window = Window::new(listener.local_addr().unwrap().port(), TOKEN.into());
+    let app = std::thread::spawn(move || {
+        let mut end = AppEnd::accept(&listener);
+        let request = end.request();
+        end.answer(&request, "");
+        drop(end);
+        let (refused, _) = listener.accept().unwrap();
+        refused.set_read_timeout(Some(WAIT)).unwrap();
+        let mut sent = String::new();
+        BufReader::new(refused).read_line(&mut sent).unwrap();
+        sent
+    });
+    assert_eq!(window.call("engine.execute", edit(1)), Ok(edit(1)));
+    wait_while_usable(|| window.is_usable());
+    let e = window.call("engine.execute", edit(2)).unwrap_err();
+    assert!(e.contains("not reachable") && e.contains("nothing was sent"), "{e}");
+    assert!(!e.contains("may or may not have run"), "{e}");
+    let sent = app.join().unwrap();
+    assert!(sent.contains(CHALLENGE_METHOD) && !sent.contains("engine.execute"), "{sent}");
+}
+
+// A request the app read and never answered may have run: it is reported and not sent again, and the
+// next call opens a new connection with only its own request.
+#[test]
+fn a_request_the_window_never_answered_is_not_sent_again() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut window = Window::new(listener.local_addr().unwrap().port(), TOKEN.into());
+    let app = std::thread::spawn(move || {
+        let mut lost = AppEnd::accept(&listener);
+        let first = lost.request();
+        drop(lost);
+        let mut next = AppEnd::accept(&listener);
+        let second = next.request();
+        next.answer(&second, "");
+        (first["params"].clone(), second["params"].clone())
+    });
+    let e = window.call("engine.execute", edit(1)).unwrap_err();
+    assert!(e.contains("may or may not have run"), "{e}");
+    assert_eq!(window.call("engine.execute", edit(2)), Ok(edit(2)));
+    assert_eq!(app.join().unwrap(), (edit(1), edit(2)));
+}
+
+// The app refuses a request it would not read (one over its size limit) with a null id, or none: the
+// call reports the app's reason and that nothing was run. The refused connection carries nothing
+// more, even while the app holds it open, and the next call opens a new one.
+#[test]
+fn a_request_the_window_refuses_without_an_id_reports_the_reason() {
+    let why = "request exceeds 1048576 bytes";
+    for refusal in [json!({"id": null, "ok": false, "error": why}), json!({"ok": false, "error": why})] {
+        let line = refusal.to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut window = Window::new(listener.local_addr().unwrap().port(), TOKEN.into());
+        let app = std::thread::spawn(move || {
+            let mut refused = AppEnd::accept(&listener);
+            let first = refused.request();
+            writeln!(refused.out, "{line}").unwrap();
+            // This end stays open until the client drops the connection, or for `WAIT`.
+            let sent_after = refused.rest();
+            let mut next = AppEnd::accept(&listener);
+            let second = next.request();
+            next.answer(&second, "");
+            (first["params"].clone(), sent_after, second["params"].clone())
+        });
+        let e = window.call("engine.execute", edit(1)).unwrap_err();
+        assert!(e.contains(why) && e.contains("nothing was run"), "{refusal}: {e}");
+        assert!(!e.contains("may or may not have run"), "{refusal}: {e}");
+        assert_eq!(window.call("engine.execute", edit(2)), Ok(edit(2)), "{refusal}");
+        assert_eq!(app.join().unwrap(), (edit(1), String::new(), edit(2)), "{refusal}");
+    }
+}
+
+// An app at its connection limit refuses the connection with a null id, whether it says so instead
+// of the challenge or of the sign-in: the call reports the reason and that nothing was sent.
+#[test]
+fn a_connection_the_window_refuses_without_an_id_reports_the_reason() {
+    for challenge_answered in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut window = Window::new(listener.local_addr().unwrap().port(), TOKEN.into());
+        let app = std::thread::spawn(move || {
+            let (mut out, _) = listener.accept().unwrap();
+            out.set_read_timeout(Some(WAIT)).unwrap();
+            let mut reader = BufReader::new(out.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if challenge_answered {
+                let (reply, _) = ServerHandshake::new().reply(line.trim_end(), TOKEN);
+                writeln!(out, "{reply}").unwrap();
+                reader.read_line(&mut line).unwrap();
+            }
+            writeln!(out, "{}", json!({"id": null, "ok": false, "error": "connection limit reached"})).unwrap();
+            // Whatever the client still sends on the refused connection.
+            let _ = reader.read_line(&mut line);
+            line
+        });
+        let e = window.call("engine.execute", edit(1)).unwrap_err();
+        assert!(e.contains("refused the connection: connection limit reached"), "challenge answered: {challenge_answered}: {e}");
+        assert!(e.contains("nothing was sent"), "challenge answered: {challenge_answered}: {e}");
+        assert!(!window.is_usable(), "challenge answered: {challenge_answered}");
+        let sent = app.join().unwrap();
+        assert!(sent.contains(CHALLENGE_METHOD) && !sent.contains("engine.execute"), "{sent}");
+    }
+}
+
+// Only a refusal answers a call without its id. A success or a notification that carries none is
+// skipped, and the call takes its own reply.
+#[test]
+fn a_line_without_an_id_that_refuses_nothing_is_skipped() {
+    let strays = [json!({"id": null, "ok": true, "result": "stray"}), json!({"ok": true, "result": "stray"}), json!({"event": "changed"})];
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut window = Window::new(listener.local_addr().unwrap().port(), TOKEN.into());
+    let app = std::thread::spawn(move || {
+        let mut end = AppEnd::accept(&listener);
+        let request = end.request();
+        for stray in strays {
+            writeln!(end.out, "{stray}").unwrap();
+        }
+        end.answer(&request, "");
+        end
+    });
+    assert_eq!(window.call("engine.execute", edit(1)), Ok(edit(1)));
+    assert!(window.is_usable(), "the connection stays open");
+    drop(window);
+    assert_eq!(app.join().unwrap().rest(), "");
+}
+
+// Without the `AI-MCP` flag, VectorCraft's own consent decides, read from the settings folder on each
+// call: with it off and the app closed, plain `mcp` runs headless as before; with it on, the
+// closed-app choice applies (an error asking to open VectorCraft here). The open window is found
+// through its connection file either way: the app only publishes one while agents may use it.
+#[test]
+fn without_the_flag_connect_agents_decides_what_plain_mcp_does() {
+    fn no_flag(connect_agents: bool) -> bool {
+        craft::automation::agents::agents_allowed(false, true, connect_agents)
+    }
+    let dir = TempFolder::new("agents-connect");
+    let backend = |read_agents: ReadAgents| {
+        let mut cfg = LiveConfig::new(dir.to_path_buf(), settings_error);
+        cfg.allowed = no_flag;
+        cfg.read_agents = Some(read_agents);
+        cfg.default_folder = Some(dir.file("Agents"));
+        LiveBackend::new(cfg)
+    };
+    let mut off = backend(|dir| (settings_error(dir), false));
+    assert!(off.call("document.inspect", json!({})).is_ok(), "off: headless, the closed-app choice doesn't apply");
+    let mut on = backend(|dir| (settings_error(dir), true));
+    let r = on.call("document.inspect", json!({}));
+    assert!(r.as_ref().is_err_and(|e| e.contains("isn't running")), "{r:?}");
+}
+
+// `agent_folders` shows the folders the window enforces, not the saved ones: none here, as when a
+// saved folder can't be used and the window refuses every file.
+#[test]
+fn the_window_reports_the_folders_it_enforces() {
+    let dir = TempFolder::new("agents-window-enforced");
+    let (port, served) = fake_window_with_folders(TOKEN, Some(json!({"read_folder": null, "write_folder": null})));
+    publish(&dir, port);
+    let mut b = live(&dir, |_| true, settings_headless, dir.file("Agents"));
+    let folders = b.call(FOLDERS_METHOD, json!({})).unwrap();
+    assert_eq!(folders, json!({"read_folder": null, "write_folder": null}));
+    assert!(served.load(Ordering::SeqCst) >= 1);
+}
+
+// With agents off the app doesn't listen (its link is the gate), and plain `mcp` runs headless with
+// only the command's folders: the closed-app choice (an error here) is for agents the person let in.
+#[test]
+fn with_agents_off_plain_mcp_runs_headless() {
+    let dir = TempFolder::new("agents-off");
+    let mut b = live(&dir, |_| false, settings_error, dir.file("Agents"));
+    assert!(!b.has_ui());
+    let r = b.call("document.inspect", json!({}));
+    assert!(r.as_ref().is_ok_and(|r| r["window"] != true), "{r:?}");
+    assert_eq!(b.call(FOLDERS_METHOD, json!({})).unwrap()["unrestricted"], true);
+    assert!(!dir.file("Agents").exists(), "the agent folder is made only for agents the person let in");
+}
+
+#[test]
+fn a_window_that_cannot_prove_the_token_gets_nothing() {
+    let dir = TempFolder::new("agents-bad-token");
+    let (port, served) = fake_window("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210");
+    publish(&dir, port);
+    let mut b = live(&dir, |_| true, settings_headless, dir.file("Agents"));
+    let e = b.call("document.inspect", json!({})).unwrap_err();
+    assert!(e.contains("could not prove"), "{e}");
+    assert_eq!(served.load(Ordering::SeqCst), 0);
+}
+
+// A tool that needs the window reports why the window could not be reached, not that it is closed.
+#[test]
+fn a_ui_tool_reports_why_the_window_could_not_be_reached() {
+    let dir = TempFolder::new("agents-ui-bad-token");
+    let (port, served) = fake_window("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210");
+    publish(&dir, port);
+    let mut b = live(&dir, |_| true, settings_headless, dir.file("Agents"));
+    let r = crate::tools::call_tool(&mut b, "inspect_ui", &json!({}));
+    assert!(r.is_error);
+    let text = r.content[0]["text"].as_str().unwrap_or_default();
+    assert!(text.contains("could not prove"), "{text}");
+    assert!(!text.contains(crate::agents::NEEDS_WINDOW), "{text}");
+    assert_eq!(served.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_connection_file_with_nothing_listening_follows_the_closed_app_choice() {
+    let dir = TempFolder::new("agents-stale");
+    publish(&dir, closed_port());
+    let mut b = live(&dir, |_| true, settings_error, dir.file("Agents"));
+    let e = b.call("document.inspect", json!({})).unwrap_err();
+    assert!(e.contains("isn't running"), "{e}");
+
+    // Headless: a session without a window, confined to the agent folders.
+    let mut b = live(&dir, |_| true, settings_headless, dir.file("Agents"));
+    assert!(!b.has_ui());
+    let folders = b.call(FOLDERS_METHOD, json!({})).unwrap();
+    assert_eq!(folders["read_folder"], json!(std::fs::canonicalize(dir.file("Agents")).map(shown).unwrap()));
+    let outside = dir.file("outside.svg");
+    std::fs::write(&outside, r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="3"/>"#).unwrap();
+    let e = b.call("app.open", json!({"path": outside.to_string_lossy()})).unwrap_err();
+    assert!(e.contains("outside the read root"), "{e}");
+}
+
+// The agent folder can't be made (its parent is a file): the headless session the person chose for
+// a closed app gets no file access, rather than access to everything.
+#[test]
+fn a_headless_agent_session_without_usable_folders_reads_and_writes_nothing() {
+    let dir = TempFolder::new("agents-no-folder");
+    std::fs::write(dir.file("blocker"), b"").unwrap();
+    let mut b = live(&dir, |_| true, settings_headless, dir.file("blocker").join("Agents"));
+    assert!(!b.has_ui());
+    let folders = b.call(FOLDERS_METHOD, json!({})).unwrap();
+    assert_ne!(folders["unrestricted"], true, "{folders}");
+    let outside = dir.file("outside.svg");
+    std::fs::write(&outside, r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="3"/>"#).unwrap();
+    let e = b.call("app.open", json!({"path": outside.to_string_lossy()})).unwrap_err();
+    assert!(e.contains("read authority is absent"), "{e}");
+    let saved = dir.file("saved.svg");
+    let e = b.call("app.save", json!({"path": saved.to_string_lossy()})).unwrap_err();
+    assert!(e.contains("write authority is absent"), "{e}");
+    assert!(!saved.exists(), "the refused save must not write the file");
+
+    // With Allow Agent Control off, the session is the ordinary headless fallback, as before.
+    fn control_off(dir: &Path) -> AgentSettings {
+        let mut s = settings_headless(dir);
+        s.allow_agent_control = false;
+        s
+    }
+    let mut b = live(&dir, |_| true, control_off, dir.file("blocker").join("Agents"));
+    assert_eq!(b.call(FOLDERS_METHOD, json!({})).unwrap()["unrestricted"], true);
+}
+
+/// A canonical path as the automation roots show it: without Windows' `\\?\` prefix.
+fn shown(p: PathBuf) -> String {
+    let s = p.to_string_lossy().into_owned();
+    s.strip_prefix(r"\\?\").map_or(s.clone(), str::to_owned)
+}

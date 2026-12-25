@@ -1,0 +1,605 @@
+//! SVG Options → Encoding, SVG Profile and embedded fonts: UTF-16 and ISO 8859-1 files read
+//! back, entity styling parses in usvg, SVG Tiny 1.2 has no filters, masks, symbols or style
+//! sheets, and embedded fonts hold only the glyphs used where their licence allows it.
+
+use craft_svg::tree::usvg;
+use std::sync::Arc;
+
+use craft_geom::{Affine, Point, Rect, shapes};
+use serde_json::json;
+use skrifa::raw::TableProvider;
+use vectorcraft_color::{BlendMode, Color, Paint};
+use vectorcraft_doc::{Appearance, CharStyle, Document, Effect, Node, NodeKind, OpacityMask, Symbol, TextObject, TextRun};
+use vectorcraft_svg::{Encoding, ExportOptions, Profile, Styling, compress_bytes, editing, export_full, import, text_of};
+use vectorcraft_testkit::format::base64_decode;
+
+fn add(d: &mut Document, mut n: Node) {
+    n.id = d.alloc_id();
+    let l = d.layers[0].id;
+    d.insert(Some(l), usize::MAX, n).unwrap();
+}
+
+fn style(family: &str, font_style: &str) -> CharStyle {
+    CharStyle { size: 24.0, font_family: family.into(), font_style: font_style.into(), fill: Paint::solid(Color::BLACK), ..CharStyle::default() }
+}
+
+fn text(at: Point, runs: &[(&str, CharStyle)]) -> Node {
+    let mut t = TextObject::point(at, "", runs[0].1.clone());
+    t.runs = runs.iter().map(|(s, st)| TextRun { text: (*s).into(), style: st.clone(), inline: None }).collect();
+    Node::new(vectorcraft_doc::NodeId(0), NodeKind::Text(Box::new(t)))
+}
+
+/// The line of type [`doc`] holds: Latin-1 characters and others the bundled fonts have.
+const LINE: &str = "Grüße — 5 €";
+
+/// A red square with a Chinese name, a Chinese title and a line of type ([`LINE`]).
+fn doc() -> Document {
+    let mut d = Document::new(300.0, 200.0);
+    d.title = "Grüße 中文".into();
+    let red = Appearance::basic(Paint::solid(Color::rgb8(255, 0, 0)), Paint::None, 0.0);
+    let mut sq = Node::path(vectorcraft_doc::NodeId(0), shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)), red);
+    sq.name = Some("方块".into());
+    add(&mut d, sq);
+    add(&mut d, text(Point::new(20.0, 120.0), &[(LINE, style("Source Sans 3", "Regular"))]));
+    d
+}
+
+fn plain(d: &Document) -> String {
+    let mut out = String::new();
+    d.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            out.push_str(&t.plain_text());
+        }
+    });
+    out
+}
+
+fn red_fill(d: &Document) -> bool {
+    let mut red = false;
+    d.walk(|n| red |= n.appearance.fill_paint() == Paint::solid(Color::rgb8(255, 0, 0)));
+    red
+}
+
+#[test]
+fn utf16_files_start_with_a_byte_order_mark_and_read_back() {
+    let o = export_full(&doc(), &ExportOptions { encoding: Encoding::Utf16, ..Default::default() }, None);
+    let bytes = o.bytes();
+    assert_eq!(&bytes[..2], &[0xfe, 0xff], "big-endian byte order mark");
+    assert_eq!(bytes.len(), 2 + 2 * o.svg.encode_utf16().count());
+    let svg = text_of(&bytes).unwrap();
+    assert!(svg.starts_with("<?xml version=\"1.0\" encoding=\"UTF-16\"?>"), "{svg}");
+    assert!(svg.contains(LINE) && svg.contains("<title>Grüße 中文</title>"), "{svg}");
+    let back = import(&svg).unwrap();
+    assert_eq!(plain(&back), LINE);
+    // Gzipped (SVGZ) too, and little-endian files from elsewhere.
+    assert_eq!(text_of(&compress_bytes(&bytes)).unwrap(), svg);
+    let le: Vec<u8> = [0xff, 0xfe].into_iter().chain(svg.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+    assert_eq!(text_of(&le).unwrap(), svg);
+    assert!(text_of(&[0xfe, 0xff, 0xd8]).is_err(), "odd UTF-16 is refused");
+}
+
+#[test]
+fn latin1_files_write_other_characters_as_references() {
+    let d = doc();
+    for (minify, styling) in [(false, Styling::PresentationAttributes), (true, Styling::StyleEntities)] {
+        let o = export_full(
+            &d,
+            &ExportOptions { encoding: Encoding::Latin1, minify, styling, preserve_editing: true, ..Default::default() },
+            Some(b"native"),
+        );
+        let bytes = o.bytes();
+        // The declaration names the encoding even minified; ü is one byte, € and 中 references.
+        assert!(bytes.starts_with(b"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>"), "{}", o.svg);
+        assert!(bytes.windows(4).any(|w| w == b"Gr\xfc\xdf"), "{}", o.svg);
+        assert!(o.svg.contains("&#x2014; 5 &#x20AC;") && o.svg.contains("&#x4E2D;&#x6587;"), "{}", o.svg);
+        assert!(o.svg.chars().all(|c| u32::from(c) < 0x100), "{}", o.svg);
+        let svg = text_of(&bytes).unwrap();
+        assert_eq!(svg, o.svg);
+        let back = import(&svg).unwrap();
+        assert_eq!(plain(&back), LINE, "{minify}");
+        assert!(red_fill(&back));
+        // usvg reads the entities (and their references) too.
+        let tree = usvg::Tree::from_str(&svg, &usvg::Options::default()).unwrap();
+        assert!(tree.root().has_children());
+        // The editing data's hash covers the file as written.
+        assert!(editing(&svg).unwrap().intact, "{minify}");
+    }
+}
+
+#[test]
+fn style_entities_parse_in_usvg() {
+    let o = export_full(&doc(), &ExportOptions { styling: Styling::StyleEntities, ..Default::default() }, None);
+    assert!(o.svg.contains("<!ENTITY st1 ") && o.svg.contains("style=\"&st1;\""), "{}", o.svg);
+    let tree = usvg::Tree::from_str(&o.svg, &usvg::Options::default()).unwrap();
+    let mut red = false;
+    fn walk(g: &usvg::Group, red: &mut bool) {
+        for n in g.children() {
+            match n {
+                usvg::Node::Path(p) => {
+                    *red |= matches!(p.fill().map(|f| f.paint()), Some(usvg::Paint::Color(c)) if (c.red, c.green, c.blue) == (255, 0, 0))
+                }
+                usvg::Node::Group(g) => walk(g, red),
+                _ => {}
+            }
+        }
+    }
+    walk(tree.root(), &mut red);
+    assert!(red, "the entity's fill reached usvg: {}", o.svg);
+}
+
+#[test]
+fn tiny_has_no_filters_masks_symbols_or_style_sheets() {
+    let mut d = Document::new(300.0, 200.0);
+    let fill = |r, g, b| Appearance::basic(Paint::solid(Color::rgb8(r, g, b)), Paint::None, 0.0);
+    // A shadowed square, a masked one in Multiply, a symbol instance and an outside stroke.
+    let mut a = Node::path(vectorcraft_doc::NodeId(0), shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)), fill(255, 0, 0));
+    a.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({}), visible: true });
+    add(&mut d, a);
+    let mut b = Node::path(vectorcraft_doc::NodeId(0), shapes::rectangle(Rect::new(80.0, 10.0, 130.0, 60.0)), fill(0, 0, 255));
+    b.blend = BlendMode::Multiply;
+    b.extras_mut().mask =
+        Some(Box::new(OpacityMask::new(Node::path(d.alloc_id(), shapes::ellipse(Rect::new(80.0, 10.0, 130.0, 60.0)), fill(255, 255, 255)), true)));
+    add(&mut d, b);
+    let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(-5.0, -5.0, 5.0, 5.0)), fill(0, 128, 0));
+    d.symbols.push(Symbol { dynamic: false, name: "Dot".into(), art: Arc::new(art) });
+    add(&mut d, Node::new(vectorcraft_doc::NodeId(0), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::translate((200.0, 30.0)) }));
+    let mut c = Node::path(
+        vectorcraft_doc::NodeId(0),
+        shapes::rectangle(Rect::new(150.0, 100.0, 250.0, 150.0)),
+        Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 6.0),
+    );
+    if let Some(vectorcraft_doc::AppearanceItem::Stroke(s)) = c.appearance.items.get_mut(1) {
+        s.align = vectorcraft_doc::StrokeAlign::Outside;
+    }
+    add(&mut d, c);
+    let full = export_full(&d, &ExportOptions { styling: Styling::InternalCss, ..Default::default() }, None).svg;
+    assert!(full.contains("<filter") && full.contains("<mask") && full.contains("<symbol") && full.contains("<style>"), "{full}");
+    let o =
+        export_full(&d, &ExportOptions { styling: Styling::InternalCss, profile: Profile::Tiny12, embed_fonts: true, ..Default::default() }, None);
+    let svg = &o.svg;
+    assert!(svg.contains("version=\"1.2\" baseProfile=\"tiny\""), "{svg}");
+    for gone in ["<filter", "<mask", "<symbol", "<style", "style=", "class=", "mix-blend-mode"] {
+        assert!(!svg.contains(gone), "{gone}: {svg}");
+    }
+    assert!(svg.contains("clip-rule=\"evenodd\""), "the outside stroke is clipped outside the shape: {svg}");
+    for w in ["filters", "masks", "style sheets"] {
+        assert!(o.warnings.iter().any(|x| x.contains(w)), "{w}: {:?}", o.warnings);
+    }
+    let back = import(svg).unwrap();
+    assert!(red_fill(&back));
+    assert!(back.symbols.is_empty(), "the instance came back as art");
+}
+
+/// Clipping paths, patterns and type on a path stay in an SVG Tiny 1.2 file as SVG 1.1 writes
+/// them, each kind with one warning, and other art gives none of these warnings.
+#[test]
+fn tiny_warns_about_clipping_paths_patterns_and_type_on_a_path() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint};
+    use vectorcraft_doc::{NodeId, PatternDef, StrokeAlign, TextKind};
+    let basic = |fill: Paint, stroke: Paint| Appearance::basic(fill, stroke, 6.0);
+    let square = |at: f64, ap: Appearance| Node::path(NodeId(0), shapes::rectangle(Rect::new(at, at, at + 40.0, at + 40.0)), ap);
+    let black = || Paint::solid(Color::BLACK);
+    let clipped = |d: &mut Document| {
+        let (mut clip, mut art) = (square(10.0, basic(Paint::None, Paint::None)), square(30.0, basic(black(), Paint::None)));
+        (clip.id, art.id) = (d.alloc_id(), d.alloc_id());
+        add(d, Node::new(NodeId(0), NodeKind::Group { children: vec![clip.into(), art.into()], clip: true }));
+    };
+    let aligned = |align: StrokeAlign| {
+        move |d: &mut Document| {
+            let mut n = square(10.0, basic(Paint::None, black()));
+            n.appearance.stroke_mut().unwrap().align = align;
+            add(d, n);
+        }
+    };
+    let conic = |d: &mut Document| {
+        let gradient = Gradient { kind: GradientKind::Conic, ..Gradient::default() };
+        add(d, square(10.0, basic(Paint::Gradient(Box::new(GradientPaint::new(gradient))), Paint::None)));
+    };
+    let patterned = |d: &mut Document| {
+        let mut tile = square(0.0, basic(black(), Paint::None));
+        tile.id = d.alloc_id();
+        d.patterns.push(PatternDef::new("Tiles", vec![tile.into()]));
+        for at in [10.0, 80.0] {
+            add(d, square(at, basic(Paint::Pattern { pattern: "Tiles".into(), xf: Affine::translate((at, 0.0)) }, Paint::None)));
+        }
+    };
+    let on_path = |d: &mut Document| {
+        let mut n = text(Point::new(0.0, 0.0), &[("Path", style("Source Sans 3", "Regular"))]);
+        if let NodeKind::Text(t) = &mut n.kind {
+            t.kind = TextKind::OnPath { path: shapes::line(Point::new(10.0, 50.0), Point::new(200.0, 90.0)), start: 0.0, end: None };
+        }
+        add(d, n);
+    };
+    let plain = |d: &mut Document| {
+        add(d, square(10.0, basic(black(), black())));
+        add(d, text(Point::new(20.0, 120.0), &[("Line", style("Source Sans 3", "Regular"))]));
+    };
+    let (inside, outside) = (aligned(StrokeAlign::Inside), aligned(StrokeAlign::Outside));
+    type Build<'a> = &'a dyn Fn(&mut Document);
+    let cases: [(&str, Build, &str, &[&str]); 7] = [
+        ("a clip group", &clipped, "<clipPath", &["clipping paths"]),
+        ("an inside stroke", &inside, "<clipPath", &["clipping paths"]),
+        ("an outside stroke", &outside, "<clipPath", &["clipping paths"]),
+        ("a conic gradient", &conic, "<clipPath", &["clipping paths"]),
+        ("two pattern fills", &patterned, "<pattern", &["patterns"]),
+        ("type on a path", &on_path, "<textPath xlink:href=", &["type on a path"]),
+        ("a square and a line of type", &plain, "<text", &[]),
+    ];
+    for (what, build, tag, kinds) in cases {
+        let mut d = Document::new(300.0, 200.0);
+        build(&mut d);
+        let tiny = export_full(&d, &ExportOptions { profile: Profile::Tiny12, ..Default::default() }, None);
+        assert!(tiny.svg.contains(tag), "{what}: {}", tiny.svg);
+        let missing = |w: &String| Some(w.strip_prefix("SVG Tiny 1.2 has no ")?.split(':').next()?.to_string());
+        assert_eq!(tiny.warnings.iter().filter_map(missing).collect::<Vec<_>>(), kinds, "{what}");
+        let full = export_full(&d, &ExportOptions::default(), None);
+        assert!(!full.warnings.iter().any(|w| w.contains("SVG Tiny")), "{what}: {:?}", full.warnings);
+    }
+}
+
+/// The fonts a file embeds: (font-family, weight, the font file).
+fn embedded(svg: &str) -> Vec<(String, u16, Vec<u8>)> {
+    let css = svg.replace("&quot;", "\"");
+    css.split("@font-face{")
+        .skip(1)
+        .map(|r| {
+            let field = |k: &str| r.split(&format!("{k}:")).nth(1).unwrap().split(';').next().unwrap().to_string();
+            let data = r.split("base64,").nth(1).unwrap().split(')').next().unwrap();
+            (field("font-family"), field("font-weight").parse().unwrap(), base64_decode(data).unwrap())
+        })
+        .collect()
+}
+
+#[test]
+fn embedded_fonts_hold_only_the_glyphs_used() {
+    let mut d = Document::new(300.0, 200.0);
+    add(&mut d, text(Point::new(20.0, 60.0), &[("Hello ", style("Source Sans 3", "Regular")), ("Bold", style("Source Sans 3", "Semibold"))]));
+    let svg = export_full(&d, &ExportOptions { embed_fonts: true, ..Default::default() }, None).svg;
+    let fonts = embedded(&svg);
+    assert_eq!(fonts.iter().map(|f| (f.0.as_str(), f.1)).collect::<Vec<_>>(), [("\"Source Sans 3\"", 400), ("\"Source Sans 3\"", 600)], "{svg}");
+    assert!(svg.contains("font-weight=\"600\"") && svg.contains("format(&quot;truetype&quot;)"), "{svg}");
+    for (_, w, data) in &fonts {
+        let f = skrifa::FontRef::new(data).unwrap();
+        let cmap = f.cmap().unwrap();
+        let want: &[char] = if *w == 400 { &['H', 'e', 'l', 'o', ' '] } else { &['B', 'o', 'l', 'd'] };
+        assert!(want.iter().all(|c| cmap.map_codepoint(*c).is_some()), "{w}");
+        assert!(cmap.map_codepoint('x').is_none(), "{w}: unused characters are left out");
+        // .notdef and the characters' own glyphs.
+        let unique = want.iter().collect::<std::collections::BTreeSet<_>>().len();
+        assert_eq!(f.maxp().unwrap().num_glyphs() as usize, unique + 1, "{w}");
+    }
+    // The weights read back as the styles.
+    let back = import(&svg).unwrap();
+    let mut styles = vec![];
+    back.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            styles.extend(t.runs.iter().map(|r| r.style.font_style.to_ascii_lowercase()));
+        }
+    });
+    assert_eq!(styles, ["regular", "semibold"]);
+    // Without the option, or with outlined text, nothing is embedded.
+    assert!(!export_full(&d, &ExportOptions::default(), None).svg.contains("@font-face"));
+    assert!(!export_full(&d, &ExportOptions { embed_fonts: true, outline_text: true, ..Default::default() }, None).svg.contains("@font-face"));
+}
+
+/// A named instance of a variable font embeds as a static font of that instance: the variable
+/// file would show its default instance in browsers (#296).
+#[test]
+fn variable_font_instances_embed_as_themselves() {
+    use vectorcraft_text::test_fonts::{VARIABLE_FAMILY, variable_font};
+    let db = vectorcraft_text::FontDb::global();
+    db.add_font(variable_font().unwrap());
+    let mut d = Document::new(300.0, 200.0);
+    add(&mut d, text(Point::new(20.0, 60.0), &[("ll", style(VARIABLE_FAMILY, "Regular")), ("ll", style(VARIABLE_FAMILY, "Bold"))]));
+    let o = export_full(&d, &ExportOptions { embed_fonts: true, ..Default::default() }, None);
+    let fonts = embedded(&o.svg);
+    assert_eq!(fonts.iter().map(|f| f.1).collect::<Vec<_>>(), [400, 700], "{:?}", o.warnings);
+    let mut advances = vec![];
+    for ((_, w, data), style) in fonts.iter().zip(["Regular", "Bold"]) {
+        let f = skrifa::FontRef::new(data).unwrap();
+        assert!(f.fvar().is_err() && f.gvar().is_err(), "{w}: a static font");
+        let gid = f.cmap().unwrap().map_codepoint('l').unwrap();
+        let adv = f.hmtx().unwrap().advance(gid).unwrap();
+        let face = db.face(VARIABLE_FAMILY, style).unwrap();
+        assert_eq!(f64::from(adv), face.advance(face.glyph_for('l')).round(), "{style}");
+        advances.push(adv);
+    }
+    assert!(advances[1] > advances[0], "{advances:?}");
+}
+
+/// Variable Font settings are written as `font-variation-settings`, with the `wght` setting as the
+/// weight and the `wdth` setting as the width; the font embeds as a static font at the settings,
+/// and the settings read back. A named instance whose width type doesn't write (Condensed) embeds
+/// under its own name.
+#[test]
+fn variable_font_settings_are_written_embedded_and_read_back() {
+    use vectorcraft_text::test_fonts::{TWO_AXIS_FAMILY as FAMILY, two_axis_font};
+    let db = vectorcraft_text::FontDb::global();
+    db.add_font(two_axis_font().unwrap());
+    let set = [("wdth".to_string(), 90.0), ("wght".to_string(), 650.0)].into_iter().collect::<std::collections::BTreeMap<_, _>>();
+    let varied = CharStyle { font_axes: set.clone(), ..style(FAMILY, "Regular") };
+    let mut d = Document::new(300.0, 200.0);
+    add(&mut d, text(Point::new(20.0, 60.0), &[("ll", style(FAMILY, "Regular")), ("ll", varied.clone())]));
+    let o = export_full(&d, &ExportOptions { embed_fonts: true, ..Default::default() }, None);
+    assert!(o.svg.contains("font-variation-settings:&quot;wdth&quot; 90, &quot;wght&quot; 650"), "{}", o.svg);
+    assert!(o.svg.contains("font-weight=\"650\"") && o.svg.contains("font-stretch=\"90%\""), "{}", o.svg);
+    let fonts = embedded(&o.svg);
+    assert_eq!(fonts.iter().map(|f| f.1).collect::<Vec<_>>(), [400, 650], "{:?}", o.warnings);
+    assert!(o.svg.contains("font-style:normal;font-stretch:90%;src:"), "{}", o.svg);
+    assert!(o.warnings.is_empty(), "{:?}", o.warnings);
+    // The Condensed instance and Regular: one weight and style, the same characters.
+    let mut same = Document::new(300.0, 200.0);
+    add(&mut same, text(Point::new(20.0, 60.0), &[("ll", style(FAMILY, "Regular")), ("ll", style(FAMILY, "Condensed"))]));
+    let two = export_full(&same, &ExportOptions { embed_fonts: true, ..Default::default() }, None);
+    let families: Vec<String> = embedded(&two.svg).into_iter().map(|f| f.0).collect();
+    assert_eq!(families, [format!("\"{FAMILY}\""), "\"BiaxtestSans-Condensed\"".to_string()], "{}", two.svg);
+    assert!(two.warnings.is_empty(), "{:?}", two.warnings);
+    let face = db.style_face(&varied).unwrap();
+    let f = skrifa::FontRef::new(&fonts[1].2).unwrap();
+    assert!(f.fvar().is_err() && f.gvar().is_err(), "a static font");
+    let adv = f.hmtx().unwrap().advance(f.cmap().unwrap().map_codepoint('l').unwrap()).unwrap();
+    assert_eq!(f64::from(adv), face.advance(face.glyph_for('l')).round());
+    let regular = db.face(FAMILY, "Regular").unwrap();
+    assert!(f64::from(adv) > regular.advance(regular.glyph_for('l')) + 5.0, "the instance's own glyphs");
+    // Read back: the settings, on the run that has them.
+    let back = import(&o.svg).unwrap();
+    let mut axes = vec![];
+    back.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            axes.extend(t.runs.iter().map(|r| r.style.font_axes.clone()));
+        }
+    });
+    assert_eq!(axes, [Default::default(), set]);
+}
+
+/// The bundled Source Sans 3 Regular renamed `family` (13 characters, as long as the original
+/// name) with OS/2 `fsType` set to `fs_type`.
+fn licensed_font(family: &str, fs_type: u16) -> Vec<u8> {
+    let mut data = include_bytes!("../../../../assets/fonts/SourceSans3-Regular.ttf").to_vec();
+    let table = |data: &[u8], tag: &[u8; 4]| {
+        let f = skrifa::FontRef::new(data).unwrap();
+        let r = f.table_directory.table_records().iter().find(|r| r.tag().to_be_bytes() == *tag).unwrap();
+        (r.offset() as usize, r.length() as usize)
+    };
+    let (os2, _) = table(&data, b"OS/2");
+    data[os2 + 8..os2 + 10].copy_from_slice(&fs_type.to_be_bytes());
+    let (name, len) = table(&data, b"name");
+    assert_eq!(family.len(), "Source Sans 3".len());
+    let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
+    for (from, to) in [(utf16("Source Sans 3"), utf16(family)), (b"Source Sans 3".to_vec(), family.as_bytes().to_vec())] {
+        let mut i = name;
+        while let Some(at) = data[i..name + len].windows(from.len()).position(|w| w == from) {
+            data[i + at..i + at + to.len()].copy_from_slice(&to);
+            i += at + to.len();
+        }
+    }
+    data
+}
+
+#[test]
+fn font_licences_are_respected() {
+    let db = vectorcraft_text::FontDb::global();
+    db.add_font(licensed_font("Sealed Sans 3", 0x0002));
+    db.add_font(licensed_font("Wholed Sans 3", 0x0100));
+    assert!(db.has_family("Sealed Sans 3") && db.has_family("Wholed Sans 3"));
+    let mut d = Document::new(300.0, 200.0);
+    add(&mut d, text(Point::new(20.0, 60.0), &[("Restricted ", style("Sealed Sans 3", "Regular")), ("whole", style("Wholed Sans 3", "Regular"))]));
+    let o = export_full(&d, &ExportOptions { embed_fonts: true, ..Default::default() }, None);
+    let fonts = embedded(&o.svg);
+    assert_eq!(fonts.len(), 1, "{:?}", o.warnings);
+    assert_eq!(fonts[0].0, "\"Wholed Sans 3\"");
+    let size = include_bytes!("../../../../assets/fonts/SourceSans3-Regular.ttf").len();
+    assert!(fonts[0].2.len() + 64 >= size, "embedded whole: {} of {size} bytes", fonts[0].2.len());
+    assert!(o.warnings.iter().any(|w| w.contains("Sealed Sans 3") && w.contains("doesn't allow embedding")), "{:?}", o.warnings);
+    assert!(o.setting_notes.iter().any(|w| w.contains("Wholed Sans 3") && w.contains("whole")), "{:?}", o.setting_notes);
+}
+
+/// The own fill of unpainted type goes on the text when its font is embedded, and stays on the glyph
+/// outlines when the font was to be embedded and can't, or draws the type without the kerning that a
+/// subset leaves out.
+#[test]
+fn an_own_fill_stays_on_outlines_without_its_font() {
+    for (family, fs_type) in [("Banned Sans 3", 0x0002), ("Allows Sans 3", 0)] {
+        vectorcraft_text::FontDb::global().add_font(licensed_font(family, fs_type));
+    }
+    for (family, chars, live) in [("Banned Sans 3", "HHH", false), ("Allows Sans 3", "HHH", true), ("Allows Sans 3", "AVA", false)] {
+        let mut n = text(Point::new(20.0, 60.0), &[(chars, CharStyle { fill: Paint::None, ..style(family, "Regular") })]);
+        n.appearance = Appearance::basic(Paint::solid(Color::rgb8(255, 0, 0)), Paint::None, 0.0).into();
+        let mut d = Document::new(300.0, 200.0);
+        add(&mut d, n);
+        let o = export_full(&d, &ExportOptions { embed_fonts: true, ..Default::default() }, None);
+        assert!(o.svg.contains("<text") && o.svg.contains("#ff0000"), "{family}, {chars}: {}", o.svg);
+        assert_eq!(o.svg.contains("<path"), !live, "{family}, {chars}: {:?}: {}", o.warnings, o.svg);
+    }
+}
+
+/// The family of the fonts only a document carries: no machine has it.
+const CARRIED: &str = "Zyxwvu Carried Blocks";
+
+/// A font with a wide low block for `a`, a narrow tall one for `b` and a glyph for `fi`, and the OS/2
+/// `fsType` `fs_type`.
+fn carried_blocks(fs_type: Option<u16>) -> Vec<u8> {
+    use vectorcraft_text::{FileFontInfo, FileGlyph, FileLigature, build_merged_file_font};
+    let block = |w: f64, h: f64| shapes::rectangle(Rect::new(0.0, 0.0, w, h)).to_bezpath();
+    let info = FileFontInfo { family: CARRIED.into(), style: "Regular".into(), fs_type, ..Default::default() };
+    let glyphs =
+        [FileGlyph { ch: 'a', outline: block(900.0, 300.0), advance: 1000.0 }, FileGlyph { ch: 'b', outline: block(200.0, 800.0), advance: 300.0 }];
+    let ligature = FileLigature { text: "fi".into(), outline: block(700.0, 700.0), advance: 800.0 };
+    build_merged_file_font(&info, &[], &glyphs, &[ligature]).unwrap()
+}
+
+/// Type `runs` in a document that carries `font` for the family [`CARRIED`], `edit`ed before the
+/// font is bound.
+fn carried_doc(font: Vec<u8>, runs: &[(&str, CharStyle)], edit: impl FnOnce(&mut TextObject)) -> Document {
+    use vectorcraft_doc::{FILE_FONT_MIME, FileFont, FileFonts, ImageBlob};
+    let mut d = Document::new(300.0, 200.0);
+    d.images.insert("carried".into(), ImageBlob::new(FILE_FONT_MIME, font));
+    let mut n = text(Point::new(20.0, 60.0), runs);
+    let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+    let fonts = vec![FileFont { family: CARRIED.into(), style: "Regular".into(), key: "carried".into() }];
+    t.file_fonts = Some(Box::new(FileFonts::new(fonts, &t.plain_text())));
+    edit(t);
+    add(&mut d, n);
+    assert!(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut d).is_empty());
+    d
+}
+
+/// The warnings that say type in a carried font is written as outlines.
+fn carried_warnings(o: &vectorcraft_svg::Output) -> Vec<&str> {
+    o.warnings.iter().map(String::as_str).filter(|w| w.contains("only the document carries")).collect()
+}
+
+/// Viewers can't find a font only the document carries by its name: its type, also beside type in
+/// an installed font and on a path, is written as the outlines the canvas draws, with one warning
+/// (#13926).
+#[test]
+fn type_in_a_carried_font_is_outlined_as_the_canvas_draws_it() {
+    use vectorcraft_testkit::raster::{assert_similar, render_artboard};
+    let carried = style(CARRIED, "Regular");
+    let line = shapes::line(Point::new(0.0, 0.0), Point::new(200.0, 40.0));
+    let on_path = |t: &mut TextObject| t.kind = vectorcraft_doc::TextKind::OnPath { path: line, start: 0.0, end: None };
+    let docs = [
+        carried_doc(carried_blocks(None), &[("abab", carried.clone())], |_| {}),
+        carried_doc(carried_blocks(None), &[("ab", carried.clone()), (" Hello", style("Source Sans 3", "Regular"))], |_| {}),
+        carried_doc(carried_blocks(None), &[("abab", carried)], on_path),
+    ];
+    for mut d in docs {
+        // A second object in the same font adds no second warning.
+        let again = Node::clone(&d.layers[0].editing_children()[0]);
+        add(&mut d, again);
+        let o = export_full(&d, &ExportOptions::default(), None);
+        assert!(!o.svg.contains("<text") && !o.svg.contains(CARRIED), "{}", o.svg);
+        assert_eq!(carried_warnings(&o).len(), 1, "{:?}", o.warnings);
+        assert_similar(&render_artboard(&d), &render_artboard(&import(&o.svg).unwrap()), 40.0, 0.01);
+    }
+}
+
+/// With its font embedded, type in a carried font stays text; where the font can't be embedded with
+/// every glyph the type uses, it is outlined and the warning says why.
+#[test]
+fn embedding_a_carried_font_keeps_its_type_live_where_the_font_can_be_embedded() {
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, colour_bitmap_font};
+    let carried = |s: &str, font: Vec<u8>| carried_doc(font, &[(s, style(CARRIED, "Regular"))], |_| {});
+    let embed = ExportOptions { embed_fonts: true, ..Default::default() };
+    let o = export_full(&carried("abab", carried_blocks(None)), &embed, None);
+    let fonts = embedded(&o.svg);
+    assert!(o.svg.contains("<text"), "{}", o.svg);
+    assert_eq!(fonts.iter().map(|f| f.0.as_str()).collect::<Vec<_>>(), [format!("\"{CARRIED}\"")], "{}", o.svg);
+    let font = skrifa::FontRef::new(&fonts[0].2).unwrap();
+    assert!(['a', 'b'].iter().all(|c| font.cmap().unwrap().map_codepoint(*c).is_some()));
+    assert!(o.warnings.is_empty(), "{:?}", o.warnings);
+    // A font embedded whole keeps its ligatures, which a subset drops.
+    let whole = export_full(&carried("abfi", carried_blocks(Some(0x0100))), &embed, None);
+    let fonts = embedded(&whole.svg);
+    assert!(whole.svg.contains("<text") && carried_warnings(&whole).is_empty(), "{:?}: {}", whole.warnings, whole.svg);
+    assert!(skrifa::FontRef::new(&fonts[0].2).unwrap().gsub().is_ok(), "the ligatures are embedded");
+
+    let tiny = ExportOptions { profile: Profile::Tiny12, ..embed.clone() };
+    let bitmap = colour_bitmap_font(false).unwrap();
+    let color = COLOUR_CHAR.to_string();
+    for (s, font, options, why) in [
+        ("abab", carried_blocks(None), &tiny, "Tiny"),
+        ("abab", carried_blocks(Some(0x0002)), &embed, "license"),
+        ("abfi", carried_blocks(None), &embed, "ligatures"),
+        (color.as_str(), bitmap, &embed, "color glyphs"),
+    ] {
+        let o = export_full(&carried(s, font), options, None);
+        assert!(!o.svg.contains("<text") && !o.svg.contains("@font-face"), "{why}: {}", o.svg);
+        let warnings = carried_warnings(&o);
+        assert!(warnings.len() == 1 && warnings[0].contains(why), "{why}: {:?}", o.warnings);
+    }
+}
+
+/// A font that can only be embedded whole and is refused is left out of the SVG: type in a carried
+/// font, and bidirectional type in any font, is outlined for it. Left-to-right type in an installed
+/// font stays live, and so does all of it with the font allowed.
+#[test]
+fn type_that_needs_a_font_left_out_of_the_file_is_outlined() {
+    let folder = "Refusd Sans 3";
+    vectorcraft_text::FontDb::global().add_font(licensed_font(folder, 0x0100));
+    assert!(vectorcraft_text::FontDb::global().has_family(folder));
+    let rtl = |st: CharStyle| CharStyle { char_direction: Some(vectorcraft_doc::ParaDirection::RightToLeft), ..st };
+    let carried = |st: CharStyle| carried_doc(carried_blocks(Some(0x0100)), &[("abab", st)], |_| {});
+    let installed = |st: CharStyle| {
+        let mut d = Document::new(300.0, 200.0);
+        add(&mut d, text(Point::new(20.0, 60.0), &[("abab", st)]));
+        d
+    };
+    for (name, d, why) in [
+        ("carried", carried(style(CARRIED, "Regular")), Some("type in a font only the document carries")),
+        ("carried, right to left", carried(rtl(style(CARRIED, "Regular"))), Some("type in a font only the document carries")),
+        ("installed, right to left", installed(rtl(style(folder, "Regular"))), Some("bidirectional text")),
+        ("installed", installed(style(folder, "Regular")), None),
+    ] {
+        let export = |check: fn(&vectorcraft_text::FontFace) -> bool| {
+            let may_embed_whole = Some(vectorcraft_svg::WholeFontCheck(check));
+            export_full(&d, &ExportOptions { embed_fonts: true, may_embed_whole, ..Default::default() }, None)
+        };
+        let allowed = export(|_| true);
+        assert!(allowed.svg.contains("<text") && embedded(&allowed.svg).len() == 1, "{name}: {:?}: {}", allowed.warnings, allowed.svg);
+        let refused = export(|_| false);
+        assert!(embedded(&refused.svg).is_empty(), "{name}: {}", refused.svg);
+        assert_eq!(refused.svg.contains("<text"), why.is_none(), "{name}: {:?}: {}", refused.warnings, refused.svg);
+        let scope = |w: &&String| w.contains("can only be embedded whole, and its file is outside the allowed read scope");
+        let warnings: Vec<_> = refused.warnings.iter().filter(scope).collect();
+        assert!(warnings.len() == 1 && why.is_none_or(|why| warnings[0].starts_with(why)), "{name}: {:?}", refused.warnings);
+    }
+    // A font the license keeps out of the file has the same effect on bidirectional type, and one that
+    // may be subset needs no whole file.
+    for (family, fs_type, live) in [("Forbid Sans 3", 0x0002, false), ("Subset Sans 3", 0, true)] {
+        vectorcraft_text::FontDb::global().add_font(licensed_font(family, fs_type));
+        let may_embed_whole = Some(vectorcraft_svg::WholeFontCheck(|_| false));
+        let o =
+            export_full(&installed(rtl(style(family, "Regular"))), &ExportOptions { embed_fonts: true, may_embed_whole, ..Default::default() }, None);
+        assert!(o.svg.contains("<text") == live && embedded(&o.svg).len() == usize::from(live), "{family}: {:?}: {}", o.warnings, o.svg);
+        assert_ne!(live, o.warnings.iter().any(|w| w.contains("license doesn't allow embedding")), "{family}: {:?}", o.warnings);
+    }
+}
+
+/// Edited type no longer takes the carried font, and type that Outline Text or another reason
+/// already writes as outlines says nothing of the font.
+#[test]
+fn only_live_type_drawn_in_a_carried_font_is_outlined_for_it() {
+    let carried = style(CARRIED, "Regular");
+    let edited = carried_doc(carried_blocks(None), &[("abab", carried.clone())], |t| t.runs[0].text.push('a'));
+    let o = export_full(&edited, &ExportOptions::default(), None);
+    assert!(o.svg.contains("<text") && carried_warnings(&o).is_empty(), "{:?}: {}", o.warnings, o.svg);
+    // Installed type beside the kept font's reference is live too.
+    let installed = carried_doc(carried_blocks(None), &[("abab", style("Source Sans 3", "Regular"))], |_| {});
+    let o = export_full(&installed, &ExportOptions::default(), None);
+    assert!(o.svg.contains("<text") && carried_warnings(&o).is_empty(), "{:?}: {}", o.warnings, o.svg);
+
+    let plain = carried_doc(carried_blocks(None), &[("abab", carried.clone())], |_| {});
+    let vertical = carried_doc(carried_blocks(None), &[("abab", carried.clone())], |t| t.vertical = true);
+    let mut rtl = carried.clone();
+    rtl.char_direction = Some(vectorcraft_doc::ParaDirection::RightToLeft);
+    let line = shapes::line(Point::new(0.0, 0.0), Point::new(200.0, 40.0));
+    let rtl = carried_doc(carried_blocks(None), &[("abab", rtl)], |t| {
+        t.kind = vectorcraft_doc::TextKind::OnPath { path: line.clone(), start: 0.0, end: None };
+    });
+    let bracketed = carried_doc(carried_blocks(None), &[("abab", carried)], |t| {
+        t.kind = vectorcraft_doc::TextKind::OnPath { path: line, start: 0.0, end: Some(0.9) };
+    });
+    for (d, outline_text, why) in
+        [(plain, true, None), (vertical, false, None), (rtl, false, Some("bidirectional")), (bracketed, false, Some("end bracket"))]
+    {
+        let o = export_full(&d, &ExportOptions { outline_text, ..Default::default() }, None);
+        assert!(!o.svg.contains("<text") && carried_warnings(&o).is_empty(), "{:?}: {}", o.warnings, o.svg);
+        assert!(why.is_none_or(|why| o.warnings.iter().any(|w| w.contains(why))), "{why:?}: {:?}", o.warnings);
+    }
+}
+
+proptest::proptest! {
+    /// Reading any bytes as SVG text never panics: byte order marks with odd or unpaired UTF-16,
+    /// declarations naming encodings, junk.
+    // test-lint: allow no-assertion a fuzz test: any bytes may decode or not; they only must not panic
+    #[test]
+    fn any_bytes_decode_or_fail_cleanly(
+        head in proptest::sample::select(vec![&b""[..], &[0xfe, 0xff][..], &[0xff, 0xfe][..], &[0xef, 0xbb, 0xbf][..], &b"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>"[..], &b"<?xml encoding='latin1"[..]]),
+        body in proptest::collection::vec(proptest::num::u8::ANY, 0..64),
+    ) {
+        let bytes: Vec<u8> = head.iter().chain(&body).copied().collect();
+        let _ = text_of(&bytes);
+        let _ = text_of(&compress_bytes(&bytes));
+    }
+}

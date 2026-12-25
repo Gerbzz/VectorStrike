@@ -1,0 +1,671 @@
+//! How much memory a document keeps that another doesn't share: what an undo step costs.
+//!
+//! Documents share structure (`Arc<Node>` children, [`crate::Shared`] resources), so an old
+//! version kept in the undo history holds only what the edits after it replaced. The estimate
+//! walks two versions side by side and visits only what isn't shared: a subtree whose `Arc` both
+//! hold costs nothing and isn't entered, so the walk is about as long as the edit was (plus a pass
+//! over each changed child list). One walk gives both directions: what the older version keeps
+//! that the newer one doesn't (the undo step's cost) and the other way round (the cost of the redo
+//! step that undoing it makes), so undo and redo needn't walk again. It counts the heap the values
+//! own (struct sizes, vector capacities, strings, JSON) plus a typical allocator overhead per
+//! allocation, without following every last field: an estimate in the right ballpark, for a
+//! memory budget, not an exact figure.
+
+use std::collections::HashSet;
+use std::mem::size_of;
+use std::sync::Arc;
+
+use craft_geom::{Affine, Anchor, PathData, SubPath};
+use serde_json::Value;
+use vectorcraft_color::{Paint, Swatch, SwatchGroup};
+
+use crate::live::{BlendSpec, EnvelopeKind};
+use crate::text::{ParaStyle, TextObject, TextRun, TextStyleDef};
+use crate::{Appearance, AppearanceItem, Document, Effect, GraphicStyle, ImageObject, Node, NodeExtras, NodeKind, SavedSelection, Shared};
+
+/// Bookkeeping and rounding a typical allocator adds to each allocation.
+const ALLOC: usize = 16;
+/// An `Arc`'s two reference counts.
+const ARC: usize = 16;
+/// The kinds of node this doesn't break down (meshes, repeats' settings, placed documents…): a
+/// typical size of what they own besides the node.
+const OTHER_KIND: usize = 256;
+
+impl Document {
+    /// Roughly how many bytes of heap this document keeps that `newer` doesn't share with it: what
+    /// keeping this version in the undo history costs while `newer` (a later version) is kept too.
+    /// Visits only the parts that aren't shared (see the [module docs](self)).
+    pub fn retained_bytes(&self, newer: &Document) -> usize {
+        self.retained_bytes_each(newer).0
+    }
+
+    /// [`Document::retained_bytes`] both ways in one walk: what this document keeps that `other`
+    /// doesn't share, and what `other` keeps that this one doesn't.
+    pub fn retained_bytes_each(&self, other: &Document) -> (usize, usize) {
+        if std::ptr::eq(self, other) {
+            return (0, 0);
+        }
+        let own = size_of::<Document>() + ALLOC + ARC;
+        let mut w = Walk { docs: [self, other], seen: [None, None], bytes: [own, own], appearances: Default::default() };
+        w.list(&self.layers, &other.layers);
+        for i in 0..self.symbols.len().max(other.symbols.len()) {
+            match (self.symbols.get(i), other.symbols.get(i)) {
+                (Some(a), Some(b)) => w.pair(&a.art, &b.art),
+                (a, b) => {
+                    a.into_iter().for_each(|a| w.alone(0, &a.art));
+                    b.into_iter().for_each(|b| w.alone(1, &b.art));
+                }
+            }
+        }
+        for i in 0..self.patterns.len().max(other.patterns.len()) {
+            match (self.patterns.get(i), other.patterns.get(i)) {
+                (Some(a), Some(b)) => w.list(&a.art, &b.art),
+                (a, b) => {
+                    a.into_iter().flat_map(|a| &a.art).for_each(|n| w.alone(0, n));
+                    b.into_iter().flat_map(|b| &b.art).for_each(|n| w.alone(1, n));
+                }
+            }
+        }
+        let [mut a, mut b] = w.bytes;
+        a += self.lists_bytes() + self.resources_bytes(other);
+        b += other.lists_bytes() + other.resources_bytes(self);
+        (a, b)
+    }
+
+    /// The symbol and pattern lists themselves (their art is counted as nodes).
+    fn lists_bytes(&self) -> usize {
+        vec_bytes(&self.symbols)
+            + self.symbols.iter().map(|s| s.name.capacity()).sum::<usize>()
+            + vec_bytes(&self.patterns)
+            + self.patterns.iter().map(|p| p.name.capacity()).sum::<usize>()
+    }
+
+    /// The document-wide lists and settings: a copy of the document copies those that aren't
+    /// [`Shared`]; the shared ones count only when `newer` has its own.
+    fn resources_bytes(&self, newer: &Document) -> usize {
+        fn shared<T>(a: &Shared<T>, b: &Shared<T>, f: impl FnOnce(&T) -> usize) -> usize {
+            if Shared::ptr_eq(a, b) { 0 } else { ALLOC + ARC + f(a) }
+        }
+        let mut n = 0;
+        n += vec_bytes(&self.artboards) + self.artboards.iter().map(|a| a.name.capacity()).sum::<usize>();
+        n += vec_bytes(&self.saved_guides) + vec_bytes(&self.views) + vec_bytes(&self.slices) + vec_bytes(&self.assets);
+        n += vec_bytes(&self.text_threads) + self.text_threads.iter().map(vec_bytes).sum::<usize>();
+        n += self.images.iter().map(|(k, b)| 4 * size_of::<usize>() + k.capacity() + b.mime.capacity() + size_of_val(b)).sum::<usize>();
+        n += map_bytes(&self.export_settings) + map_bytes(&self.extra) + self.print_setup.as_ref().map_or(0, json_bytes);
+        n += self.title.capacity();
+        n += shared(&self.swatches, &newer.swatches, |s| swatches_bytes(s));
+        n += shared(&self.swatch_groups, &newer.swatch_groups, |g| {
+            vec_bytes(g) + g.iter().map(|g: &SwatchGroup| g.name.capacity() + swatches_bytes(&g.swatches)).sum::<usize>()
+        });
+        n += shared(&self.graphic_styles, &newer.graphic_styles, |g| {
+            vec_bytes(g) + g.iter().map(|g: &GraphicStyle| g.name.capacity() + appearance_heap_bytes(&g.appearance)).sum::<usize>()
+        });
+        n += shared(&self.materials, &newer.materials, |m| vec_bytes(m) + m.iter().map(crate::MaterialPreset::heap_bytes).sum::<usize>());
+        let styles = |s: &Vec<TextStyleDef>| {
+            vec_bytes(s) + s.iter().map(|s| s.name.capacity() + map_bytes(&s.attrs) + map_bytes(&s.char_attrs)).sum::<usize>()
+        };
+        n += shared(&self.char_styles, &newer.char_styles, styles);
+        n += shared(&self.para_styles, &newer.para_styles, styles);
+        n += shared(&self.composite_fonts, &newer.composite_fonts, |c| {
+            let part = |p: &crate::CompositePart| p.font.capacity() + p.style.capacity();
+            let custom = |f: &crate::CompositeFont| {
+                vec_bytes(&f.custom) + f.custom.iter().map(|s| s.name.capacity() + s.characters.capacity() + part(&s.part)).sum::<usize>()
+            };
+            vec_bytes(c)
+                + c.iter()
+                    .map(|f| f.name.capacity() + crate::CharClass::ALL.into_iter().map(|k| part(f.parts.get(k))).sum::<usize>() + custom(f))
+                    .sum::<usize>()
+        });
+        n += shared(&self.kinsoku_sets, &newer.kinsoku_sets, |k| {
+            vec_bytes(k)
+                + k.iter()
+                    .map(|s: &crate::KinsokuSet| {
+                        s.name.capacity()
+                            + vec_bytes(&s.cannot_start)
+                            + vec_bytes(&s.cannot_end)
+                            + vec_bytes(&s.hanging)
+                            + vec_bytes(&s.inseparable)
+                            + s.inseparable.iter().map(String::capacity).sum::<usize>()
+                    })
+                    .sum::<usize>()
+        });
+        n += shared(&self.mojikumi_sets, &newer.mojikumi_sets, |sets| {
+            vec_bytes(sets) + sets.iter().map(crate::MojikumiSet::heap_bytes).sum::<usize>()
+        });
+        n += shared(&self.saved_selections, &newer.saved_selections, |s| {
+            vec_bytes(s) + s.iter().map(|s: &SavedSelection| s.name.capacity() + vec_bytes(&s.objects)).sum::<usize>()
+        });
+        n += shared(&self.variables, &newer.variables, |v| {
+            // Map entries: the key and value plus a share of the tree's nodes.
+            let entry = 2 * size_of::<usize>();
+            vec_bytes(&v.variables)
+                + v.variables.iter().map(|v| v.name.capacity()).sum::<usize>()
+                + vec_bytes(&v.datasets)
+                + v.datasets.iter().map(|d| d.name.capacity() + d.values.keys().map(|k| entry + k.capacity() + 32).sum::<usize>()).sum::<usize>()
+                + v.bindings.values().map(|b| entry + 8 + b.iter().map(|s| entry + s.capacity()).sum::<usize>()).sum::<usize>()
+        });
+        n += shared(&self.unknown, &newer.unknown, map_bytes);
+        n += shared(&self.svg_source_ids, &newer.svg_source_ids, |ids| {
+            vec_bytes(ids) + ids.iter().map(|entry| entry.base.capacity() + entry.id.capacity()).sum::<usize>()
+        });
+        n
+    }
+}
+
+/// One estimate in progress: two documents walked side by side.
+struct Walk<'a> {
+    docs: [&'a Document; 2],
+    /// For each side, every node the other document holds (by address), built the first time a
+    /// node of that side that the other may share has no counterpart in place: then a node moved
+    /// elsewhere (grouped, say) is still found shared.
+    seen: [Option<HashSet<usize>>; 2],
+    /// For each side, what it keeps that the other doesn't.
+    bytes: [usize; 2],
+    /// For each side, the appearances counted so far (by address): objects that share one (a
+    /// graphic style applied to them all) count it once.
+    appearances: [HashSet<usize>; 2],
+}
+
+impl Walk<'_> {
+    /// Two versions of a child list: the nodes in the same place on both sides (the same `Arc`, or
+    /// versions of the same object) are compared in place; the others (inserted, deleted, moved)
+    /// may still be shared from elsewhere.
+    fn list(&mut self, a: &[Arc<Node>], b: &[Arc<Node>]) {
+        let same = |x: &Arc<Node>, y: &Arc<Node>| Arc::ptr_eq(x, y) || x.id == y.id;
+        // In place from the start and from the end: an insertion or deletion shifts only what is
+        // between.
+        let head = a.iter().zip(b).take_while(|(x, y)| same(x, y)).count();
+        let (a_rest, b_rest) = (a.get(head..).unwrap_or_default(), b.get(head..).unwrap_or_default());
+        let tail = a_rest.iter().rev().zip(b_rest.iter().rev()).take_while(|(x, y)| same(x, y)).count();
+        for (x, y) in a.iter().zip(b).take(head).chain(a_rest.iter().rev().zip(b_rest.iter().rev()).take(tail)) {
+            self.pair(x, y);
+        }
+        let a_mid = a_rest.get(..a_rest.len().saturating_sub(tail)).unwrap_or_default();
+        let b_mid = b_rest.get(..b_rest.len().saturating_sub(tail)).unwrap_or_default();
+        for i in 0..a_mid.len().max(b_mid.len()) {
+            match (a_mid.get(i), b_mid.get(i)) {
+                (Some(x), Some(y)) if same(x, y) => self.pair(x, y),
+                (x, y) => {
+                    x.into_iter().for_each(|x| self.alone(0, x));
+                    y.into_iter().for_each(|y| self.alone(1, y));
+                }
+            }
+        }
+    }
+
+    /// Node `a` and `b` in the same place on the two sides: nothing when they are the same `Arc`,
+    /// both nodes and what under them isn't shared when they are versions of the same object.
+    fn pair(&mut self, a: &Arc<Node>, b: &Arc<Node>) {
+        if Arc::ptr_eq(a, b) {
+            return;
+        }
+        if a.id != b.id {
+            self.alone(0, a);
+            self.alone(1, b);
+            return;
+        }
+        let [ca, cb] = &mut self.appearances;
+        self.bytes[0] += node_bytes(a, Some(b), ca);
+        self.bytes[1] += node_bytes(b, Some(a), cb);
+        match (a.children(), b.children()) {
+            (Some(x), Some(y)) => self.list(x, y),
+            (x, y) => {
+                x.into_iter().flatten().for_each(|c| self.alone(0, c));
+                y.into_iter().flatten().for_each(|c| self.alone(1, c));
+            }
+        }
+        match (&a.extras().mask, &b.extras().mask) {
+            (Some(x), Some(y)) => self.pair(&x.art, &y.art),
+            (x, y) => {
+                x.iter().for_each(|m| self.alone(0, &m.art));
+                y.iter().for_each(|m| self.alone(1, &m.art));
+            }
+        }
+    }
+
+    /// Node `n` of side `side` without a counterpart in place, and what under it the other side
+    /// doesn't hold.
+    fn alone(&mut self, side: usize, n: &Arc<Node>) {
+        if self.other_holds(side, n) {
+            return;
+        }
+        if let (Some(b), Some(counted)) = (self.bytes.get_mut(side), self.appearances.get_mut(side)) {
+            *b += node_bytes(n, None, counted);
+        }
+        for c in n.children().into_iter().flatten() {
+            self.alone(side, c);
+        }
+        if let Some(m) = &n.extras().mask {
+            self.alone(side, &m.art);
+        }
+    }
+
+    /// Whether the document across from `side` holds node `n` somewhere.
+    fn other_holds(&mut self, side: usize, n: &Arc<Node>) -> bool {
+        // Held only where it was found: not in the other document (which would hold it too). So
+        // new art inserted by the edit is told apart without looking.
+        if Arc::strong_count(n) == 1 {
+            return false;
+        }
+        let (Some(other), Some(seen)) = (self.docs.get(1 - side.min(1)), self.seen.get_mut(side)) else { return false };
+        let seen = seen.get_or_insert_with(|| {
+            fn add(n: &Arc<Node>, out: &mut HashSet<usize>) {
+                // A node already seen was entered already (a node shared within the document).
+                if !out.insert(Arc::as_ptr(n) as usize) {
+                    return;
+                }
+                for c in n.children().into_iter().flatten() {
+                    add(c, out);
+                }
+                if let Some(m) = &n.extras().mask {
+                    add(&m.art, out);
+                }
+            }
+            let mut out = HashSet::new();
+            let roots = other.layers.iter().chain(other.symbols.iter().map(|s| &s.art)).chain(other.patterns.iter().flat_map(|p| &p.art));
+            for n in roots {
+                add(n, &mut out);
+            }
+            out
+        });
+        seen.contains(&(Arc::as_ptr(n) as usize))
+    }
+}
+
+/// One node's own heap: the node, and what it owns besides its children and mask art (counted
+/// as nodes of their own). Its appearance counts unless `other`, its other version, shares it, or
+/// another node of the same side shares it and was counted already (its address is in `counted`).
+fn node_bytes(n: &Node, other: Option<&Node>, counted: &mut HashSet<usize>) -> usize {
+    fn boxed<T>(b: &Option<Box<T>>) -> usize {
+        b.as_ref().map_or(0, |_| ALLOC + size_of::<T>())
+    }
+    let mut b = ALLOC + ARC + size_of::<Node>();
+    b += n.name.as_ref().map_or(0, String::capacity);
+    if !other.is_some_and(|m| Shared::ptr_eq(&m.appearance, &n.appearance)) && counted.insert(&*n.appearance as *const Appearance as usize) {
+        b += ALLOC + ARC + appearance_heap_bytes(&n.appearance);
+    }
+    if let Some(e) = n.extras_box() {
+        b += ALLOC + size_of::<NodeExtras>();
+        b += boxed(&e.mask) + boxed(&e.graph) + boxed(&e.shaper) + boxed(&e.attrs) + boxed(&e.slice) + boxed(&e.perspective);
+        b += e.attrs.as_deref().map_or(0, attrs_bytes);
+        b += boxed(&e.dimension) + boxed(&e.live_paint_gaps) + boxed(&e.colorize) + boxed(&e.placed_around);
+        b += e
+            .color_mask
+            .as_deref()
+            .map_or(0, |m| ALLOC + size_of::<crate::color_mask::ColorMask>() + m.key.capacity() + m.from.capacity() + m.colors.capacity() * 3);
+        b += e.trace.as_ref().map_or(0, |t| ALLOC + size_of::<Value>() + json_bytes(t));
+        b += e.flare.as_ref().map_or(0, |f| ALLOC + size_of::<crate::flare::FlareSpec>() + json_bytes(&f.params));
+        b += e
+            .generated
+            .as_ref()
+            .map_or(0, |g| ALLOC + size_of::<crate::generated::GeneratedArt>() + g.plugin.capacity() + g.name.capacity() + map_bytes(&g.params));
+        b += e.intertwine.as_deref().map_or(0, |a| ALLOC + size_of::<PathData>() + path_bytes(a));
+        if e.intertwine_tiers.capacity() > 0 {
+            b += ALLOC + e.intertwine_tiers.capacity() * size_of::<PathData>() + e.intertwine_tiers.iter().map(path_bytes).sum::<usize>();
+        }
+        b += e.symbol_overrides.capacity() * size_of::<crate::SymbolOverride>();
+        b += e.objects_on_path.as_deref().map_or(0, |o| {
+            ALLOC + size_of::<crate::objects_on_path::ObjectsOnPath>() + o.members.capacity() * size_of::<crate::objects_on_path::Member>()
+        });
+    }
+    b += match &n.kind {
+        NodeKind::Path { path, live, .. } => {
+            let was = other.and_then(|o| match &o.kind {
+                NodeKind::Path { path, .. } => Some(path),
+                _ => None,
+            });
+            path_bytes_besides(path, was) + boxed(live)
+        }
+        NodeKind::Layer { children, .. }
+        | NodeKind::Group { children, .. }
+        | NodeKind::Compound { children, .. }
+        | NodeKind::Intertwine { children } => vec_bytes(children),
+        NodeKind::Blend { children, spec } => vec_bytes(children) + blend_spec_bytes(spec),
+        NodeKind::Envelope { content, .. } => vec_bytes(content) + 2 * ALLOC + size_of::<EnvelopeKind>() + size_of::<Affine>(),
+        NodeKind::Repeat(r) => vec_bytes(&r.source) + OTHER_KIND,
+        NodeKind::Text(t) => ALLOC + text_bytes(t),
+        NodeKind::Image(im) => ALLOC + size_of::<ImageObject>() + im.key.capacity(),
+        NodeKind::SymbolInstance { symbol, .. } => symbol.capacity(),
+        _ => OTHER_KIND,
+    };
+    b
+}
+
+fn blend_spec_bytes(spec: &BlendSpec) -> usize {
+    ALLOC
+        + size_of::<BlendSpec>()
+        + vec_bytes(&spec.matches)
+        + spec
+            .matches
+            .iter()
+            .map(|pair| {
+                vec_bytes(&pair.layout)
+                    + vec_bytes(&pair.members)
+                    + vec_bytes(&pair.contours)
+                    + pair.contours.iter().map(|m| vec_bytes(&m.parts) + m.splits.iter().map(vec_bytes).sum::<usize>()).sum::<usize>()
+            })
+            .sum::<usize>()
+}
+
+fn path_bytes(p: &PathData) -> usize {
+    path_bytes_besides(p, None)
+}
+
+/// [`path_bytes`] without the anchor chunks that `other` (another version of the path) holds too:
+/// a version made by changing one anchor shares every chunk but the one it changed.
+fn path_bytes_besides(p: &PathData, other: Option<&PathData>) -> usize {
+    let mut shared: Vec<usize> =
+        other.map(|o| o.subpaths.iter().flat_map(|s| s.anchors.chunk_allocations()).map(|(id, _)| id).collect()).unwrap_or_default();
+    shared.sort_unstable();
+    let chunk = ALLOC + ARC + size_of::<Vec<Anchor>>() + ALLOC;
+    let anchors: usize = p
+        .subpaths
+        .iter()
+        .map(|s| {
+            let table = s.anchors.table_bytes();
+            let own: usize = s
+                .anchors
+                .chunk_allocations()
+                .filter(|(id, _)| shared.binary_search(id).is_err())
+                .map(|(_, capacity)| chunk + capacity * size_of::<Anchor>())
+                .sum();
+            if table == 0 { own } else { ALLOC + table + own }
+        })
+        .sum();
+    anchors + if p.subpaths.capacity() == 0 { 0 } else { ALLOC + p.subpaths.capacity() * size_of::<SubPath>() }
+}
+
+fn text_bytes(t: &TextObject) -> usize {
+    size_of::<TextObject>()
+        + vec_bytes(&t.runs)
+        + t.runs.iter().map(|r: &TextRun| r.text.capacity()).sum::<usize>()
+        + t.paras.capacity() * size_of::<ParaStyle>()
+        + vec_bytes(&t.wrap)
+        + t.wrap.iter().map(|shape| vec_bytes(&shape.member_ends)).sum::<usize>()
+        + vec_bytes(&t.cached_baselines)
+}
+
+/// Approximate retained memory of an appearance and its owned buffers, without serialization.
+pub fn appearance_heap_bytes(a: &Appearance) -> usize {
+    size_of::<Appearance>()
+        + vec_bytes(&a.items)
+        + a.items
+            .iter()
+            .map(|item| {
+                let paint = paint_heap_bytes(item.paint());
+                let effects = effects_heap(item.effects());
+                let stroke = match item {
+                    AppearanceItem::Stroke(s) => {
+                        s.dash.as_ref().map_or(0, |d| vec_bytes(&d.pattern))
+                            + s.profile.as_ref().map_or(0, |p| vec_bytes(&p.points))
+                            + [&s.pressure, &s.tilt, &s.wheel].into_iter().flatten().map(|p| vec_bytes(&p.points)).sum::<usize>()
+                            + [&s.bearing, &s.rotation].into_iter().flatten().map(|p| vec_bytes(&p.points)).sum::<usize>()
+                            + s.brush.as_ref().map_or(0, String::capacity)
+                    }
+                    _ => 0,
+                };
+                paint + effects + stroke
+            })
+            .sum::<usize>()
+        + effects_heap(&a.effects)
+}
+
+fn effects_heap(effects: &Vec<Effect>) -> usize {
+    vec_bytes(effects) + effects.iter().map(|e| e.id.capacity() + json_bytes(&e.params)).sum::<usize>()
+}
+
+/// Approximate heap retained by one paint, without serializing it.
+pub fn paint_heap_bytes(p: &Paint) -> usize {
+    match p {
+        Paint::Solid { swatch, .. } => swatch.as_ref().map_or(0, String::capacity),
+        Paint::Gradient(g) => {
+            ALLOC
+                + size_of_val(&**g)
+                + vec_bytes(&g.gradient.stops)
+                + g.gradient.stops.iter().map(|s| s.swatch.as_ref().map_or(0, String::capacity)).sum::<usize>()
+                + g.swatch.as_ref().map_or(0, String::capacity)
+                + g.freeform.as_ref().map_or(0, |f| vec_bytes(&f.points) + vec_bytes(&f.lines) + f.lines.iter().map(vec_bytes).sum::<usize>())
+        }
+        Paint::Pattern { pattern, .. } => pattern.capacity(),
+        Paint::None => 0,
+    }
+}
+
+fn swatches_bytes(s: &[Swatch]) -> usize {
+    ALLOC + std::mem::size_of_val(s) + s.iter().map(|w| w.name.capacity() + paint_heap_bytes(&w.paint)).sum::<usize>()
+}
+
+/// The heap an object's attributes own: their text, data, events, classes, foreign attributes and
+/// tags.
+fn attrs_bytes(a: &crate::ObjectAttributes) -> usize {
+    let pairs = |v: &Vec<(String, String)>| vec_bytes(v) + v.iter().map(|(k, v)| k.capacity() + v.capacity()).sum::<usize>();
+    a.url.capacity()
+        + a.note.capacity()
+        + pairs(&a.data)
+        + pairs(&a.events)
+        + vec_bytes(&a.classes)
+        + a.classes.iter().map(String::capacity).sum::<usize>()
+        + vec_bytes(&a.foreign)
+        + a.foreign.iter().map(|f| f.ns.capacity() + f.prefix.capacity() + f.name.capacity() + f.value.capacity()).sum::<usize>()
+        + vec_bytes(&a.tags)
+        + a.tags.iter().map(|t| t.name.capacity() + t.value.capacity()).sum::<usize>()
+}
+
+/// A vector's buffer (not what its elements own).
+fn vec_bytes<T>(v: &Vec<T>) -> usize {
+    if v.capacity() == 0 { 0 } else { ALLOC + v.capacity() * size_of::<T>() }
+}
+
+fn map_bytes(m: &serde_json::Map<String, Value>) -> usize {
+    m.iter().map(|(k, v)| ALLOC + 4 * size_of::<usize>() + k.capacity() + size_of::<Value>() + json_bytes(v)).sum()
+}
+
+/// The heap a JSON value owns.
+fn json_bytes(v: &Value) -> usize {
+    match v {
+        Value::String(s) => s.capacity(),
+        Value::Array(a) => vec_bytes(a) + a.iter().map(json_bytes).sum::<usize>(),
+        Value::Object(m) => map_bytes(m),
+        _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft_geom::shapes;
+
+    fn doc_with_rects(n: usize) -> Document {
+        let mut d = Document::new(1000.0, 1000.0);
+        let layer = d.layers[0].id;
+        for i in 0..n {
+            let id = d.alloc_id();
+            let r = shapes::rectangle(kurbo::Rect::new(i as f64, 0.0, i as f64 + 10.0, 10.0));
+            d.insert(Some(layer), usize::MAX, Node::path(id, r, Appearance::default_art())).unwrap();
+        }
+        d
+    }
+
+    #[test]
+    fn every_pen_recording_of_a_stroke_counts() {
+        use crate::{AngleProfile, PressureProfile};
+        let plain = Appearance::default_art();
+        let base = appearance_heap_bytes(&plain);
+        let ramp = || PressureProfile { points: (0..100).map(|i| (f64::from(i) / 99.0, 0.5)).collect() };
+        let turn = || AngleProfile { points: (0..100).map(|i| (f64::from(i) / 99.0, 10.0)).collect() };
+        for i in 0..5 {
+            let mut a = plain.clone();
+            let s = a.stroke_mut().unwrap();
+            match i {
+                0 => s.pressure = Some(ramp()),
+                1 => s.tilt = Some(ramp()),
+                2 => s.bearing = Some(turn()),
+                3 => s.rotation = Some(turn()),
+                _ => s.wheel = Some(ramp()),
+            }
+            assert!(appearance_heap_bytes(&a) >= base + 100 * size_of::<(f64, f64)>(), "recording {i}");
+        }
+    }
+
+    #[test]
+    fn an_unchanged_copy_keeps_nothing_of_its_own() {
+        let d = doc_with_rects(10);
+        let copy = d.clone();
+        // Only the document itself and its own lists: no node, no shared resource.
+        let own = size_of::<Document>() + ALLOC + ARC + d.lists_bytes() + d.resources_bytes(&d);
+        assert_eq!(d.retained_bytes(&copy), own);
+        assert_eq!(d.retained_bytes(&d), 0);
+    }
+
+    #[test]
+    fn a_blend_with_stored_matches_retains_more_memory() {
+        let mut before = Document::new(1000.0, 1000.0);
+        let layer = before.layers[0].id;
+        let mut group = |path| {
+            let member = Arc::new(Node::path(before.alloc_id(), path, Appearance::default_art()));
+            Arc::new(Node::group(before.alloc_id(), vec![member]))
+        };
+        let triangle = SubPath::polyline(&[kurbo::Point::new(0.0, 0.0), kurbo::Point::new(10.0, 0.0), kurbo::Point::new(5.0, 10.0)], true);
+        let children = vec![group(PathData::single(triangle)), group(shapes::rectangle(kurbo::Rect::new(20.0, 0.0, 30.0, 10.0)))];
+        let id = before.alloc_id();
+        let matches = crate::blend::blend_matches(&children, &BlendSpec::default());
+        before.insert(Some(layer), 0, Node::new(id, NodeKind::Blend { children, spec: Box::default() })).unwrap();
+        let mut after = before.clone();
+        let NodeKind::Blend { spec, .. } = &mut after.node_mut(id).unwrap().kind else { panic!("expected a blend") };
+        assert!(!matches[0].members.is_empty());
+        assert!(matches[0].contours[0].splits.iter().any(|s| !s.is_empty()));
+        let spec_with = |matches| super::blend_spec_bytes(&BlendSpec { matches, ..BlendSpec::default() });
+        let mut unsplit = matches.clone();
+        unsplit[0].contours[0].splits = Default::default();
+        assert!(spec_with(matches.clone()) > spec_with(unsplit), "the splits are counted");
+        spec.matches = matches;
+        let (without, with) = before.retained_bytes_each(&after);
+        assert!(with > without, "the stored matches own heap memory");
+    }
+
+    /// Moving every rectangle: each keeps its old node and anchors (its appearance stays shared).
+    /// The process grew by about 775 bytes per moved rectangle when measured (#1244), about 490
+    /// once nodes kept their rarely set parts out of line.
+    #[test]
+    fn moving_rectangles_costs_their_nodes() {
+        let n = 1000;
+        let before = doc_with_rects(n);
+        let mut after = before.clone();
+        let ids: Vec<_> = after.layers[0].children().unwrap().iter().map(|c| c.id).collect();
+        for id in ids {
+            let node = after.node_mut(id).unwrap();
+            if let NodeKind::Path { path, .. } = &mut node.kind {
+                for a in path.subpaths.iter_mut().flat_map(|s| s.anchors.iter_mut()) {
+                    a.p.x += 5.0;
+                }
+            }
+        }
+        let per = before.retained_bytes(&after) / n;
+        assert!(per >= 400, "{per} bytes per moved rectangle");
+        // The node, its subpath and its four anchors, and what the allocations around them add.
+        let most = 2 * (size_of::<Node>() + size_of::<SubPath>() + 4 * size_of::<Anchor>());
+        assert!(per < most, "{per} bytes per moved rectangle, at most {most}");
+    }
+
+    /// An object's attributes count with their text: a version of a rectangle with a long tag and
+    /// a long note keeps both.
+    #[test]
+    fn tags_and_notes_count() {
+        let before = doc_with_rects(1);
+        let mut after = before.clone();
+        let id = after.layers[0].children().unwrap()[0].id;
+        after.node_mut(id).unwrap().edit_attrs(|a| {
+            a.note = "n".repeat(30_000);
+            a.tags.push(crate::ObjectTag { id: 1, name: "size".into(), value: "v".repeat(60_000) });
+        });
+        let bytes = after.retained_bytes(&before);
+        assert!(bytes >= 90_000, "{bytes} bytes for a rectangle with 90,000 bytes of attributes");
+    }
+
+    #[test]
+    fn a_grouped_object_is_found_shared() {
+        let before = doc_with_rects(100);
+        let mut after = before.clone();
+        let ids: Vec<_> = after.layers[0].children().unwrap().iter().map(|c| c.id).collect();
+        // Put the rectangles in a group (the same Arcs, elsewhere).
+        let gid = after.alloc_id();
+        let layer = Arc::make_mut(&mut after.layers[0]);
+        let kids = std::mem::take(layer.children_mut().unwrap());
+        layer.children_mut().unwrap().push(Arc::new(Node::group(gid, kids)));
+        assert_eq!(ids.len(), 100);
+        assert_eq!(before.retained_bytes(&after), with_its_layer(&before, &after), "only the old layer and its child list");
+    }
+
+    /// What `before` keeps when only its first layer and that layer's child list are its own.
+    fn with_its_layer(before: &Document, after: &Document) -> usize {
+        before.retained_bytes(&before.clone()) + node_bytes(&before.layers[0], Some(&after.layers[0]), &mut HashSet::new())
+    }
+
+    /// One walk gives both ways, each what a walk the other way gives; an insertion and a deletion
+    /// cost the side that has the objects.
+    #[test]
+    fn both_ways_at_once() {
+        let before = doc_with_rects(100);
+        let mut after = before.clone();
+        let layer = after.layers[0].id;
+        for at in [0, 50, usize::MAX] {
+            let id = after.alloc_id();
+            let r = shapes::rectangle(kurbo::Rect::new(0.0, 0.0, 10.0, 10.0));
+            after.insert(Some(layer), at, Node::path(id, r, Appearance::default_art())).unwrap();
+        }
+        let (kept, added) = before.retained_bytes_each(&after);
+        assert_eq!((kept, added), (before.retained_bytes(&after), after.retained_bytes(&before)));
+        assert_eq!(after.retained_bytes_each(&before), (added, kept));
+        // The old layer and its list are the old version's own; the new one holds three new nodes.
+        assert_eq!(kept, with_its_layer(&before, &after));
+        assert!(added > kept + 3 * 300, "{added} for three new rectangles");
+    }
+
+    /// Objects given one shared appearance (a graphic style applied to them all) count it once.
+    #[test]
+    fn a_shared_appearance_counts_once() {
+        let n = 100;
+        let before = doc_with_rects(n);
+        let ids: Vec<_> = before.layers[0].children().unwrap().iter().map(|c| c.id).collect();
+        let ap = Appearance::basic(Paint::None, Paint::solid(vectorcraft_color::Color::BLACK), 2.0);
+        let restyled = |each: bool| {
+            let mut d = before.clone();
+            let one = Shared::new(ap.clone());
+            for id in &ids {
+                d.node_mut(*id).unwrap().appearance = if each { Shared::new(ap.clone()) } else { one.clone() };
+            }
+            d
+        };
+        let (shared, copies) = (restyled(false), restyled(true));
+        let (kept, added) = before.retained_bytes_each(&shared);
+        assert_eq!(shared.retained_bytes_each(&before), (added, kept));
+        let (kept_copies, added_copies) = before.retained_bytes_each(&copies);
+        assert_eq!(kept, kept_copies, "the old version keeps the same either way");
+        assert_eq!(added_copies - added, (n - 1) * (ALLOC + ARC + appearance_heap_bytes(&ap)));
+    }
+
+    #[test]
+    fn a_resource_counts_only_when_changed() {
+        let before = doc_with_rects(1);
+        let mut after = before.clone();
+        let same = before.retained_bytes(&after);
+        after.swatches.push(before.swatches[1].clone());
+        assert!(before.retained_bytes(&after) > same + 1000, "the old swatch list is the old version's own");
+    }
+
+    #[test]
+    fn retained_svg_source_ids_count_only_when_replaced() {
+        let mut before = doc_with_rects(100);
+        let ids: Vec<_> = before.layers[0].children().unwrap().iter().map(|c| c.id).collect();
+        let assignments = |suffix: &str| {
+            ids.iter().map(|&node| crate::SvgSourceId { node, base: format!("path{}", node.0), id: format!("path{}{suffix}", node.0) }).collect()
+        };
+        before.retain_svg_source_ids(assignments(""));
+        let shared = before.clone();
+        let unchanged = before.retained_bytes(&shared);
+        let mut after = before.clone();
+        after.retain_svg_source_ids(assignments("-renamed"));
+        let table = vec_bytes(&before.svg_source_ids) + before.svg_source_ids.iter().map(|e| e.base.capacity() + e.id.capacity()).sum::<usize>();
+        assert_eq!(before.retained_bytes(&after), unchanged + ALLOC + ARC + table, "the old ID table is the old version's own");
+    }
+}

@@ -1,6 +1,6 @@
 //! Graphic style libraries: named, read-only sets of graphic styles (Window → Graphic Style
 //! Libraries). The built-in ones are generated here in code ([`STYLE_LIBRARIES`]); user libraries
-//! are `.vcstyles` files ([`write`], [`read`]): JSON holding the styles and the pattern
+//! are `.vcstyles` files ([`write`], [`read`]): JSON holding the styles and the pattern and brush
 //! definitions they paint with.
 //!
 //! Library styles stand alone: no id, and no links to the swatches of the document they came from
@@ -8,17 +8,18 @@
 
 use std::sync::{Arc, OnceLock};
 
+use craft_geom::Point;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
-use vectorcraft_geom::Point;
 
+use crate::swatches::walk_with_masks;
 use crate::{
-    Appearance, AppearanceItem, Arrowhead, Dash, Document, Effect, FillLayer, GraphicStyle, Knockout, LineCap, LineJoin, PatternDef, StrokeAlign,
-    StrokeLayer, WidthProfile,
+    Appearance, AppearanceItem, Arrowhead, Dash, Document, Effect, FillLayer, GraphicStyle, Knockout, LineCap, LineJoin, Node, NodeKind, PatternDef,
+    StrokeAlign, StrokeLayer, WidthProfile,
 };
 
-/// A graphic style library: its name, its styles and the patterns they paint with.
+/// A graphic style library: its name, its styles and the patterns and brushes they paint with.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct StyleLibrary {
     pub name: String,
@@ -27,6 +28,10 @@ pub struct StyleLibrary {
     /// The pattern swatches the styles' fills and strokes paint with.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub patterns: Vec<PatternDef>,
+    /// The definitions of the brushes the styles' strokes name, as a document stores its brush
+    /// library (its `brushes` value). Files written before libraries held brushes have none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub brushes: Vec<Value>,
 }
 
 impl StyleLibrary {
@@ -41,7 +46,8 @@ impl StyleLibrary {
     }
 
     /// The document's styles `names` (empty: all of them, in panel order) as a library named
-    /// `name`, standing alone ([`GraphicStyle::standalone`]) with the patterns they paint with.
+    /// `name`, standing alone ([`GraphicStyle::standalone`]) with the patterns they paint with. Its
+    /// `brushes` are left empty for the caller, which can read brush definitions, to fill in.
     pub fn from_document(d: &Document, names: &[String], name: String) -> Result<Self, String> {
         if let Some(n) = names.iter().find(|n| d.graphic_style(n).is_none()) {
             return Err(format!("no graphic style `{n}`"));
@@ -56,7 +62,7 @@ impl StyleLibrary {
                 patterns.push(def.clone());
             }
         }
-        Ok(Self { name, styles, patterns })
+        Ok(Self { name, styles, patterns, brushes: vec![] })
     }
 }
 
@@ -71,17 +77,17 @@ impl GraphicStyle {
     pub fn standalone(&self) -> GraphicStyle {
         let mut g = GraphicStyle { id: 0, ..self.clone() };
         for it in &mut g.appearance.items {
-            match it.paint_mut() {
-                // The colour shown stays, unlinked.
-                Paint::Solid { swatch, tint, .. } => (*swatch, *tint) = (None, 1.0),
-                Paint::Gradient(gp) => {
-                    gp.swatch = None;
-                    gp.gradient.stops.iter_mut().for_each(|st| st.set_color(st.color, None));
-                }
-                Paint::None | Paint::Pattern { .. } => {}
-            }
+            unlink_paint(it.paint_mut());
         }
         g
+    }
+
+    /// The names of the document's brushes the style's strokes use.
+    pub fn brushes(&self) -> impl Iterator<Item = &str> {
+        self.appearance.items.iter().filter_map(|it| match it {
+            AppearanceItem::Stroke(s) if s.brush_placement.is_none() => s.brush.as_deref(),
+            _ => None,
+        })
     }
 
     /// The names of the patterns the style's fills and strokes paint with.
@@ -91,12 +97,70 @@ impl GraphicStyle {
             _ => None,
         })
     }
+
+    /// The names of the brushes the style draws with, each once: those its strokes use
+    /// ([`Self::brushes`]), then those used by the strokes in the tile art of the patterns it paints
+    /// with, looked up in `patterns` ([`art_brushes`]).
+    pub fn brushes_with_tiles<'a>(&'a self, patterns: &'a [PatternDef]) -> Vec<&'a str> {
+        let mut out: Vec<&str> = vec![];
+        let mut add = |b: &'a str| {
+            if !out.contains(&b) {
+                out.push(b);
+            }
+        };
+        self.brushes().for_each(&mut add);
+        for p in self.patterns().filter_map(|name| patterns.iter().find(|p| p.name == name)) {
+            for art in &p.art {
+                art_brushes(art, false, &mut add);
+            }
+        }
+        out
+    }
+}
+
+/// Call `f` with the name of the brush of each stroke in `n` and its subtree, including type
+/// paths, opacity masks and Shaper looks, as [`GraphicStyle::brushes`] counts a style's strokes.
+/// Only the Shaper looks that edges can show count ([`crate::shaper::ShaperSpec::edge_looks`]),
+/// unless `undrawn` adds the others: a face draws no stroke.
+pub fn art_brushes<'a>(n: &'a Node, undrawn: bool, f: &mut dyn FnMut(&'a str)) {
+    walk_with_masks(n, &mut |m| {
+        let type_path = match &m.kind {
+            NodeKind::Text(t) => t.type_path_paint.as_deref(),
+            _ => None,
+        };
+        let recipes = m.extras().shaper.iter().flat_map(|spec| if undrawn { spec.looks().collect::<Vec<_>>() } else { spec.edge_looks() });
+        for it in std::iter::once(&*m.appearance).chain(type_path).chain(recipes).flat_map(|a| &a.items) {
+            if let AppearanceItem::Stroke(s) = it
+                && s.brush_placement.is_none()
+                && let Some(b) = s.brush.as_deref()
+            {
+                f(b);
+            }
+        }
+    });
+}
+
+/// Unlink `paint` from the swatches it names: the color or gradient it shows stays.
+pub fn unlink_paint(paint: &mut Paint) {
+    match paint {
+        Paint::Solid { swatch, tint, .. } => (*swatch, *tint) = (None, 1.0),
+        Paint::Gradient(gp) => {
+            gp.swatch = None;
+            gp.gradient.stops.iter_mut().for_each(|st| st.set_color(st.color, None));
+        }
+        Paint::None | Paint::Pattern { .. } => {}
+    }
 }
 
 // ---------- .vcstyles files ----------
 
 /// The extension (and `format` header) of graphic style library files.
 pub const STYLES_EXT: &str = "vcstyles";
+
+/// The version of the `.vcstyles` files [`write`] writes. Version 2: a positive Twist angle turns
+/// clockwise ([`crate::twist`]). Version 3: Pucker & Bloat moves an anchor its whole amount of the
+/// way to the center ([`crate::pucker_bloat`]).
+const STYLES_VERSION: u32 = 3;
 
 /// The file: a header around the library.
 #[derive(Serialize, Deserialize)]
@@ -109,28 +173,78 @@ struct NativeFile {
 
 /// `lib` as a `.vcstyles` file.
 pub fn write(lib: &StyleLibrary) -> String {
-    let file = NativeFile { format: STYLES_EXT.into(), version: 1, library: lib.clone() };
+    let file = NativeFile { format: STYLES_EXT.into(), version: STYLES_VERSION, library: lib.clone() };
     serde_json::to_string_pretty(&file).unwrap_or_default()
 }
 
-/// Read a `.vcstyles` file; an unnamed library is called `name`.
+/// Rarity Tiers: loot-grade fills and glows for RPG/gamedev art (original, catalogue stylize effects only).
+fn rarity_tiers() -> Vec<GraphicStyle> {
+    vec![
+        style("Common Fill", vec![F(fill("#95a5a6")), S(stroke("#5d6d7e", 1.0))], vec![]),
+        style(
+            "Rare Glow",
+            vec![F(fill("#3498db"))],
+            vec![fx("stylize.outerGlow", json!({"mode": "normal", "opacity": 80.0, "blur": 6.0, "color": "#5dade2"}))],
+        ),
+        style(
+            "Epic Edge",
+            vec![F(fill("#9b59b6")), S(stroke("#6c3483", 2.0))],
+            vec![fx("stylize.innerGlow", json!({"mode": "screen", "opacity": 70.0, "blur": 5.0, "color": "#d2b4de", "source": "edge"}))],
+        ),
+        style(
+            "Legendary Aura",
+            vec![F(fill("#f39c12"))],
+            vec![fx("stylize.outerGlow", json!({"mode": "normal", "opacity": 85.0, "blur": 8.0, "color": "#f7dc6f"}))],
+        ),
+        style(
+            "Mythic Pulse",
+            vec![F(fill("#e74c3c")), S(round("#922b21", 2.0))],
+            vec![fx("stylize.outerGlow", json!({"mode": "normal", "opacity": 75.0, "blur": 7.0, "color": "#f1948a"}))],
+        ),
+        style(
+            "Unique Shine",
+            vec![F(fill("#1abc9c")), S(stroke("#0e6655", 1.5))],
+            vec![fx("stylize.dropShadow", json!({"mode": "multiply", "opacity": 45.0, "x": 2.0, "y": 3.0, "blur": 4.0, "color": "#1d1b2a"}))],
+        ),
+    ]
+}
+
+/// Read a `.vcstyles` file; an unnamed library is called `name`. A version 1 file was written by
+/// an app that turned Twist counterclockwise: its Twist angles are negated. A file before version 3
+/// has its Pucker & Bloat amounts halved.
 pub fn read(text: &str, name: &str) -> Result<StyleLibrary, String> {
     let f: NativeFile = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| format!("not a graphic style library: {e}"))?;
     if f.format != STYLES_EXT {
         return Err(format!("not a graphic style library (format `{}`)", f.format));
     }
     let mut lib = f.library;
+    if f.version < crate::twist::TWIST_CLOCKWISE_SINCE {
+        crate::twist::negate_library(&mut lib);
+    }
+    if f.version < STYLES_VERSION {
+        crate::pucker_bloat::halve_library(&mut lib);
+    }
     if lib.name.trim().is_empty() {
         lib.name = name.into();
     }
     Ok(lib)
 }
 
-/// Does `text` look like a `.vcstyles` file (its header names the format)?
+/// Does `text` look like a `.vcstyles` file? It must be a JSON object (after a BOM and leading
+/// whitespace) that has `"vcstyles"` in its first 256 characters, where [`write`] puts the
+/// header, or whose top-level `format` is `"vcstyles"`, as in a file saved with its keys sorted.
 pub fn sniff(text: &str) -> bool {
+    /// The top-level `format` of a JSON object; every other value is skipped.
+    #[derive(Deserialize)]
+    struct Header {
+        format: Option<String>,
+    }
     let t = text.trim_start_matches('\u{feff}').trim_start();
+    if !t.starts_with('{') {
+        return false;
+    }
     let head = t.char_indices().nth(256).map_or(t, |(i, _)| &t[..i]);
-    t.starts_with('{') && head.contains(&format!("\"{STYLES_EXT}\""))
+    head.contains(&format!("\"{STYLES_EXT}\"")) || serde_json::from_str::<Header>(t).is_ok_and(|h| h.format.as_deref() == Some(STYLES_EXT))
 }
 
 // ---------- built-in libraries ----------
@@ -147,16 +261,23 @@ pub const STYLE_LIBRARIES: &[BuiltinStyleLibrary] = &[
     BuiltinStyleLibrary { id: "shadows-glows", name: "Shadows and Glows", make: shadows_glows },
     BuiltinStyleLibrary { id: "outlines-rules", name: "Outlines and Rules", make: outlines_rules },
     BuiltinStyleLibrary { id: "hand-drawn", name: "Hand-Drawn", make: hand_drawn },
+    BuiltinStyleLibrary { id: "textures", name: "Textures", make: textures },
+    BuiltinStyleLibrary { id: "painted-sketched", name: "Painted and Sketched", make: painted_sketched },
+    BuiltinStyleLibrary { id: "paper-cutouts", name: "Paper Cutouts", make: paper_cutouts },
     BuiltinStyleLibrary { id: "gradient-finishes", name: "Gradient Finishes", make: gradient_finishes },
     BuiltinStyleLibrary { id: "shape-effects", name: "Shape Effects", make: shape_effects },
     BuiltinStyleLibrary { id: "blends-transparency", name: "Blends and Transparency", make: blends_transparency },
+    BuiltinStyleLibrary { id: "game-hud", name: "Game HUD", make: game_hud },
+    BuiltinStyleLibrary { id: "status-effects", name: "Status Effects", make: status_effects },
+    BuiltinStyleLibrary { id: "neon-glow", name: "Neon & Glow", make: neon_glow },
+    BuiltinStyleLibrary { id: "rarity-tiers", name: "Rarity Tiers", make: rarity_tiers },
 ];
 
 /// Built-in library `id`, made once.
 pub fn builtin_style_library(id: &str) -> Option<Arc<StyleLibrary>> {
     static LIBS: OnceLock<Vec<Arc<StyleLibrary>>> = OnceLock::new();
     let libs = LIBS.get_or_init(|| {
-        STYLE_LIBRARIES.iter().map(|b| Arc::new(StyleLibrary { name: b.name.into(), styles: (b.make)(), patterns: vec![] })).collect()
+        STYLE_LIBRARIES.iter().map(|b| Arc::new(StyleLibrary { name: b.name.into(), styles: (b.make)(), ..Default::default() })).collect()
     });
     STYLE_LIBRARIES.iter().position(|b| b.id == id).map(|i| libs[i].clone())
 }
@@ -182,14 +303,20 @@ fn round(h: &str, width: f64) -> StrokeLayer {
     StrokeLayer { cap: LineCap::Round, join: LineJoin::Round, ..stroke(h, width) }
 }
 
-/// Live effect `id` with `params` (the others keep the effect's defaults).
-fn fx(id: &str, params: Value) -> Effect {
+/// Live effect `id` with `params` (the others keep the effect's defaults). A Warp draws with its
+/// style's Bézier net, as a new Warp does.
+fn fx(id: &str, mut params: Value) -> Effect {
+    if id.starts_with("warp.")
+        && let Value::Object(m) = &mut params
+    {
+        m.entry("version").or_insert(json!(crate::live::WARP_NET));
+    }
     Effect { id: id.into(), params, visible: true }
 }
 
 /// A gradient of `(offset, colour, opacity)` stops.
 fn gradient(kind: GradientKind, stops: &[(f32, &str, f32)]) -> Gradient {
-    Gradient { kind, stops: stops.iter().map(|&(offset, c, opacity)| GradientStop { opacity, ..GradientStop::new(offset, hex(c)) }).collect() }
+    Gradient::new(kind, stops.iter().map(|&(offset, c, opacity)| GradientStop { opacity, ..GradientStop::new(offset, hex(c)) }).collect())
 }
 
 /// A linear gradient fitted to each object's box at `angle` degrees (90: upwards).
@@ -307,8 +434,114 @@ fn hand_drawn() -> Vec<GraphicStyle> {
             vec![F(fill("#bde0fe")), S(round("#3a5a9b", 1.5))],
             vec![fx("distort.zigZag", json!({"size": 3.0, "relative": false, "ridges": 5, "points": "smooth"}))],
         ),
-        style("Puffy", vec![F(fill("#ffc8dd")), S(round("#c9184a", 1.5))], vec![fx("distort.puckerBloat", json!({"amount": 25.0}))]),
-        style("Starburst", vec![F(fill("#ffbe0b")), S(stroke("#fb5607", 1.0))], vec![fx("distort.puckerBloat", json!({"amount": -40.0}))]),
+        style("Puffy", vec![F(fill("#ffc8dd")), S(round("#c9184a", 1.5))], vec![fx("distort.puckerBloat", json!({"amount": 12.5}))]),
+        style("Starburst", vec![F(fill("#ffbe0b")), S(stroke("#fb5607", 1.0))], vec![fx("distort.puckerBloat", json!({"amount": -20.0}))]),
+    ]
+}
+
+/// Painted and Sketched: one catalog paint or sketch effect over the whole appearance, so it
+/// repaints the fill and the stroke together (sponge, bristles, pastels, charcoal and ink).
+fn painted_sketched() -> Vec<GraphicStyle> {
+    vec![
+        style("Washed Blue", vec![F(fill("#8ab9c9"))], vec![fx("artistic.sponge", json!({"brushSize": 4.0, "definition": 6.0, "smoothness": 5.0}))]),
+        style(
+            "Bristle Ochre",
+            vec![F(fill("#c4975a"))],
+            vec![fx("artistic.paintDaubs", json!({"brushSize": 8.0, "sharpness": 7.0, "brushType": "lightRough"}))],
+        ),
+        style(
+            "Pastel Heather",
+            vec![F(fill("#a78ca5"))],
+            vec![fx(
+                "artistic.roughPastels",
+                json!({
+                    "strokeLength": 8.0,
+                    "strokeDetail": 9.0,
+                    "texture": "canvas",
+                    "scaling": 100.0,
+                    "relief": 45.0,
+                    "lightDirection": "topLeft",
+                    "invert": false
+                }),
+            )],
+        ),
+        style(
+            "Charcoal Shade",
+            vec![F(fill("#666666")), S(stroke("#1c1c1c", 6.0))],
+            vec![fx("sketch.charcoal", json!({"thickness": 3.0, "detail": 3.0, "lightDarkBalance": 55.0}))],
+        ),
+        style(
+            "Ink Contour",
+            vec![F(fill("#d9e2df")), S(stroke("#26323b", 2.0))],
+            vec![fx("brushStrokes.inkOutlines", json!({"strokeLength": 6.0, "darkIntensity": 0.0, "lightIntensity": 0.0}))],
+        ),
+        style(
+            "Wet Ink",
+            vec![F(fill("#637b85")), S(stroke("#c4d2d4", 8.0))],
+            vec![fx("brushStrokes.sumiE", json!({"strokeWidth": 7.0, "strokePressure": 5.0, "contrast": 0.0}))],
+        ),
+        style(
+            "Fine Pen",
+            vec![F(fill("#8f8b80"))],
+            vec![fx("sketch.graphicPen", json!({"strokeLength": 6.0, "lightDarkBalance": 55.0, "strokeDirection": "rightDiagonal"}))],
+        ),
+    ]
+}
+
+/// Paper Cutouts: original layered paper colors with visible cut edges and crisp cast shadows.
+fn paper_cutouts() -> Vec<GraphicStyle> {
+    let cutout = |name: &str, face: &str, edge: &str, rim: &str, shadow: &str, x: f64, y: f64| {
+        style(
+            name,
+            vec![F(fill(face)), S(stroke(edge, 7.0)), S(stroke(rim, 2.0))],
+            vec![fx("stylize.dropShadow", json!({"mode": "normal", "opacity": 100.0, "x": x, "y": y, "blur": 0.0, "color": shadow}))],
+        )
+    };
+    vec![
+        cutout("Coral Layers", "#ff6b6b", "#f9c74f", "#fff4e6", "#6d597a", 5.0, 5.0),
+        cutout("Mint Layers", "#80cbc4", "#2a9d8f", "#e9f5db", "#355070", 4.0, 6.0),
+        cutout("Midnight Layers", "#3d5a80", "#ee6c4d", "#e0fbfc", "#1b263b", 6.0, 4.0),
+        cutout("Sunflower Sheet", "#ffbe0b", "#fb5607", "#fff3b0", "#6a4c93", 3.0, 6.0),
+        cutout("Rose Layers", "#f28482", "#84a59d", "#f7ede2", "#4a4e69", 6.0, 3.0),
+        cutout("Monochrome Stack", "#f5f5f5", "#444444", "#ffffff", "#222222", 5.0, 5.0),
+    ]
+}
+
+/// Textures: fills and strokes painted with the catalog's texture effects (grain, canvas and
+/// burlap surfaces, craquelure, tiles, patchwork, stained glass and water paper).
+fn textures() -> Vec<GraphicStyle> {
+    let surface = |texture: &str, scaling: f64, relief: f64, light: &str| {
+        fx("texture.texturizer", json!({"texture": texture, "scaling": scaling, "relief": relief, "lightDirection": light, "invert": false}))
+    };
+    vec![
+        style(
+            "Fine Grain",
+            vec![F(fill("#c9ada7")), S(stroke("#4a4e69", 1.0))],
+            vec![fx("texture.grain", json!({"intensity": 35.0, "contrast": 55.0, "grainType": "regular"}))],
+        ),
+        style("Canvas Weave", vec![F(fill("#e9d8a6"))], vec![surface("canvas", 100.0, 6.0, "topLeft")]),
+        style("Burlap Sack", vec![F(fill("#bc8a5f")), S(stroke("#6f4518", 1.5))], vec![surface("burlap", 120.0, 8.0, "top")]),
+        style(
+            "Cracked Glaze",
+            vec![F(fill("#94d2bd")), S(stroke("#005f73", 1.0))],
+            vec![fx("texture.craquelure", json!({"crackSpacing": 12.0, "crackDepth": 5.0, "crackBrightness": 8.0}))],
+        ),
+        style(
+            "Mosaic Floor",
+            vec![F(fill("#0a9396"))],
+            vec![fx("texture.mosaicTiles", json!({"tileSize": 10.0, "groutWidth": 3.0, "lightenGrout": 8.0}))],
+        ),
+        style("Quilted Squares", vec![F(fill("#ee9b00"))], vec![fx("texture.patchwork", json!({"squareSize": 5.0, "relief": 10.0}))]),
+        style(
+            "Leaded Glass",
+            vec![F(FillLayer::new(linear(-45.0, &[(0.0, "#ae2012", 1.0), (0.5, "#ee9b00", 1.0), (1.0, "#005f73", 1.0)])))],
+            vec![fx("texture.stainedGlass", json!({"cellSize": 8.0, "borderThickness": 4.0, "lightIntensity": 3.0}))],
+        ),
+        style(
+            "Damp Paper",
+            vec![F(fill("#3a78c2")), S(stroke("#1f2f66", 4.0))],
+            vec![fx("sketch.waterPaper", json!({"fiberLength": 12.0, "brightness": 50.0, "contrast": 50.0}))],
+        ),
     ]
 }
 
@@ -445,6 +678,109 @@ fn blends_transparency() -> Vec<GraphicStyle> {
     ]
 }
 
+/// Game HUD: fills and glows for health, mana, damage and quest chrome (original arcade/HUD look).
+fn game_hud() -> Vec<GraphicStyle> {
+    vec![
+        style("Health Fill", vec![F(fill("#e74c3c")), S(stroke("#5c1a1a", 1.25))], vec![]),
+        style(
+            "Mana Glow",
+            vec![F(fill("#3498db"))],
+            vec![fx("stylize.outerGlow", json!({"mode": "normal", "opacity": 85.0, "blur": 7.0, "color": "#5dade2"}))],
+        ),
+        style(
+            "Damage Flash",
+            vec![F(fill("#ff6b35"))],
+            vec![fx("stylize.innerGlow", json!({"mode": "screen", "opacity": 80.0, "blur": 8.0, "color": "#ffe66d", "source": "edge"}))],
+        ),
+        style("Quest Outline", vec![F(fill("#f7f3e8")), S(round("#2c3e50", 3.0))], vec![]),
+        style(
+            "Coin Shine",
+            vec![F(fill("#f1c40f")), S(stroke("#b7950b", 1.5))],
+            vec![fx("stylize.dropShadow", json!({"mode": "multiply", "opacity": 40.0, "x": 2.0, "y": 3.0, "blur": 4.0, "color": "#1d1b2a"}))],
+        ),
+        style(
+            "Boss Alert",
+            vec![F(fill("#1a1a2e")), S(round("#e94560", 2.5))],
+            vec![fx("stylize.outerGlow", json!({"mode": "normal", "opacity": 75.0, "blur": 6.0, "color": "#e94560"}))],
+        ),
+    ]
+}
+
+/// Status Effects: buffs and debuffs for RPG/gamedev art (original, catalogue stylize effects only).
+fn status_effects() -> Vec<GraphicStyle> {
+    let stealth = GraphicStyle {
+        opacity: 0.45,
+        blend: BlendMode::Normal,
+        ..style("Stealth Fade", vec![F(fill("#7f8c8d")), S(stroke("#2c3e50", 1.0))], vec![])
+    };
+    vec![
+        style(
+            "Poison Tint",
+            vec![F(fill("#2ecc71"))],
+            vec![fx("stylize.outerGlow", json!({"mode": "normal", "opacity": 80.0, "blur": 6.0, "color": "#58d68d"}))],
+        ),
+        style(
+            "Freeze Edge",
+            vec![F(fill("#aed6f1")), S(stroke("#5dade2", 2.0))],
+            vec![fx("stylize.innerGlow", json!({"mode": "screen", "opacity": 70.0, "blur": 5.0, "color": "#d6eaf8", "source": "edge"}))],
+        ),
+        style(
+            "Burn Aura",
+            vec![F(fill("#e67e22"))],
+            vec![fx("stylize.outerGlow", json!({"mode": "normal", "opacity": 85.0, "blur": 8.0, "color": "#f39c12"}))],
+        ),
+        style(
+            "Stun Pulse",
+            vec![F(fill("#f4d03f"))],
+            vec![fx("stylize.outerGlow", json!({"mode": "normal", "opacity": 75.0, "blur": 7.0, "color": "#f7dc6f"}))],
+        ),
+        stealth,
+        style(
+            "Shield Buff",
+            vec![F(fill("#85c1e9")), S(round("#2874a6", 2.0))],
+            vec![fx("stylize.outerGlow", json!({"mode": "normal", "opacity": 70.0, "blur": 5.0, "color": "#5dade2"}))],
+        ),
+    ]
+}
+
+/// Neon & Glow: original multi-layer procedural styles with neon tubes, laser beams, and glowing halos.
+fn neon_glow() -> Vec<GraphicStyle> {
+    vec![
+        style(
+            "Cyan Neon",
+            vec![S(StrokeLayer { opacity: 0.7, ..round("#00e5ff", 6.0) }), S(round("#ffffff", 1.5))],
+            vec![fx("stylize.dropShadow", json!({"mode": "screen", "opacity": 85.0, "x": 0.0, "y": 0.0, "blur": 8.0, "color": "#00e5ff"}))],
+        ),
+        GraphicStyle {
+            blend: BlendMode::Screen,
+            ..style(
+                "Magenta Laser",
+                vec![S(StrokeLayer { blend: BlendMode::Screen, ..round("#ff007f", 5.0) }), S(round("#ffffff", 1.5))],
+                vec![fx("stylize.outerGlow", json!({"mode": "screen", "opacity": 90.0, "blur": 8.0, "color": "#ff007f"}))],
+            )
+        },
+        style(
+            "Amber Tube",
+            vec![S(StrokeLayer { opacity: 0.8, ..round("#ff8c00", 6.0) }), S(round("#ffea00", 1.5))],
+            vec![fx("stylize.outerGlow", json!({"mode": "screen", "opacity": 85.0, "blur": 8.0, "color": "#ff8c00"}))],
+        ),
+        style(
+            "Electric Lime",
+            vec![S(StrokeLayer { opacity: 0.75, ..round("#39ff14", 6.0) }), S(round("#ffffff", 1.5))],
+            vec![fx("stylize.outerGlow", json!({"mode": "screen", "opacity": 90.0, "blur": 8.0, "color": "#39ff14"}))],
+        ),
+        style(
+            "Pulse Violet",
+            vec![S(StrokeLayer { opacity: 0.75, ..round("#7b2cbf", 5.0) }), S(round("#e0aaff", 1.5))],
+            vec![
+                fx("stylize.innerGlow", json!({"mode": "screen", "opacity": 75.0, "blur": 6.0, "color": "#c77dff", "source": "edge"})),
+                fx("stylize.outerGlow", json!({"mode": "screen", "opacity": 85.0, "blur": 8.0, "color": "#7b2cbf"})),
+            ],
+        ),
+        style("Cobalt Phosphor", vec![S(round("#0047ab", 6.0)), S(round("#ffffff", 1.5))], vec![fx("blur.gaussian", json!({"radius": 2.0}))]),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -467,6 +803,96 @@ mod tests {
         }
         assert!(Arc::ptr_eq(&builtin_style_library("hand-drawn").unwrap(), &builtin_style_library("hand-drawn").unwrap()), "made once");
         assert!(builtin_style_library("nope").is_none());
+        let game = builtin_style_library("game-hud").unwrap();
+        assert_eq!(game.name, "Game HUD");
+        let names: Vec<&str> = game.styles.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, ["Health Fill", "Mana Glow", "Damage Flash", "Quest Outline", "Coin Shine", "Boss Alert"]);
+        let status = builtin_style_library("status-effects").unwrap();
+        assert_eq!(status.name, "Status Effects");
+        let status_names: Vec<&str> = status.styles.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(status_names, ["Poison Tint", "Freeze Edge", "Burn Aura", "Stun Pulse", "Stealth Fade", "Shield Buff"]);
+        let textures = builtin_style_library("textures").unwrap();
+        assert_eq!(textures.name, "Textures");
+        let texture_names: Vec<&str> = textures.styles.iter().map(|g| g.name.as_str()).collect();
+        let expected =
+            ["Fine Grain", "Canvas Weave", "Burlap Sack", "Cracked Glaze", "Mosaic Floor", "Quilted Squares", "Leaded Glass", "Damp Paper"];
+        assert_eq!(texture_names, expected);
+        for b in STYLE_LIBRARIES.iter().filter(|b| b.id != "textures") {
+            let lib = builtin_style_library(b.id).unwrap();
+            assert!(lib.styles.iter().all(|g| !expected.contains(&g.name.as_str())), "{} shares a name with Textures", b.id);
+        }
+        let ids: Vec<&str> = STYLE_LIBRARIES.iter().map(|b| b.id).collect();
+        assert_eq!(ids.iter().position(|&i| i == "textures"), ids.iter().position(|&i| i == "hand-drawn").map(|i| i + 1), "after Hand-Drawn");
+    }
+
+    #[test]
+    fn paper_cutouts_have_layered_edges_and_crisp_shadows() {
+        let lib = builtin_style_library("paper-cutouts").unwrap();
+        assert_eq!(lib.name, "Paper Cutouts");
+        let names: Vec<&str> = lib.styles.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, ["Coral Layers", "Mint Layers", "Midnight Layers", "Sunflower Sheet", "Rose Layers", "Monochrome Stack"]);
+        for g in &lib.styles {
+            assert_eq!(g.appearance.items.len(), 3, "{} has a face and two cut edges", g.name);
+            assert!(matches!(g.appearance.items[0], AppearanceItem::Fill(_)));
+            assert!(matches!(g.appearance.items[1], AppearanceItem::Stroke(_)));
+            assert!(matches!(g.appearance.items[2], AppearanceItem::Stroke(_)));
+            assert_eq!(g.appearance.effects.len(), 1);
+            let shadow = &g.appearance.effects[0];
+            assert_eq!(shadow.id, "stylize.dropShadow");
+            assert_eq!(shadow.params["blur"], 0.0);
+            assert_eq!(shadow.params["opacity"], 100.0);
+        }
+        assert_eq!(read(&write(&lib), "Fallback").unwrap(), *lib);
+    }
+
+    /// The built-in styles' Warps draw with the map a new Warp takes.
+    #[test]
+    fn builtin_warp_styles_take_the_nets_map() {
+        let mut warps = 0;
+        for b in STYLE_LIBRARIES {
+            let lib = builtin_style_library(b.id).unwrap();
+            for g in &lib.styles {
+                let mut effects: Vec<&Effect> = g.appearance.effects.iter().collect();
+                effects.extend(g.appearance.items.iter().flat_map(|i| i.effects()));
+                for e in effects.into_iter().filter(|e| e.id.starts_with("warp.")) {
+                    assert_eq!(e.params["version"], json!(crate::live::WARP_NET), "{} › {}: {}", b.id, g.name, e.id);
+                    warps += 1;
+                }
+            }
+        }
+        assert!(warps >= 3, "{warps}");
+    }
+
+    #[test]
+    fn painted_and_sketched_follows_textures_with_one_effect_per_style() {
+        let ids: Vec<&str> = STYLE_LIBRARIES.iter().map(|b| b.id).collect();
+        let at = ids.iter().position(|&id| id == "painted-sketched").expect("listed");
+        assert_eq!(ids[at - 1], "textures");
+        let lib = builtin_style_library("painted-sketched").unwrap();
+        assert_eq!(lib.name, "Painted and Sketched");
+        let names: Vec<&str> = lib.styles.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, ["Washed Blue", "Bristle Ochre", "Pastel Heather", "Charcoal Shade", "Ink Contour", "Wet Ink", "Fine Pen"]);
+        // The effects of each style, in the order of `names`.
+        let effects: Vec<Vec<&str>> = lib.styles.iter().map(|g| g.appearance.effects.iter().map(|e| e.id.as_str()).collect()).collect();
+        assert_eq!(
+            effects.iter().map(|e| e.join("+")).collect::<Vec<_>>(),
+            [
+                "artistic.sponge",
+                "artistic.paintDaubs",
+                "artistic.roughPastels",
+                "sketch.charcoal",
+                "brushStrokes.inkOutlines",
+                "brushStrokes.sumiE",
+                "sketch.graphicPen"
+            ]
+        );
+        let on_items = lib.styles.iter().flat_map(|g| &g.appearance.items).filter(|i| !i.effects().is_empty()).count();
+        assert_eq!(on_items, 0, "no effects on a fill or stroke");
+        // No other built-in library holds a style of the same name.
+        for b in STYLE_LIBRARIES.iter().filter(|b| b.id != "painted-sketched") {
+            let other = builtin_style_library(b.id).unwrap();
+            assert!(other.styles.iter().all(|g| !names.contains(&g.name.as_str())), "{}", b.id);
+        }
     }
 
     #[test]
@@ -480,6 +906,20 @@ mod tests {
         let unnamed = write(&StyleLibrary { name: " ".into(), ..lib.clone() });
         assert_eq!(read(&unnamed, "Mine").unwrap().name, "Mine");
         assert!(read("{\"format\": \"vcswatches\", \"version\": 1, \"name\": \"x\"}", "x").is_err());
+    }
+
+    #[test]
+    fn a_library_saved_with_sorted_keys_is_still_a_library() {
+        let lib = (*builtin_style_library("gradient-finishes").unwrap()).clone();
+        // serde_json's Value sorts keys, so `brushes` and `name` come before `format`.
+        let mut v: Value = serde_json::from_str(&write(&lib)).unwrap();
+        v["brushes"] = json!([{"name": "x".repeat(300)}]);
+        let text = v.to_string();
+        assert!(text.find("\"vcstyles\"").unwrap() > 256);
+        assert!(sniff(&text));
+        // Outside the prefix, a nested format cannot override the top-level format.
+        let nested = json!({"brushes": [{"name": "x".repeat(300)}], "inner": {"format": "vcstyles"}, "format": "vectorcraft"});
+        assert!(!sniff(&nested.to_string()));
     }
 
     #[test]
@@ -507,5 +947,37 @@ mod tests {
         let g = GraphicStyle::new("G", Appearance::basic(Paint::Gradient(Box::new(gp)), Paint::None, 1.0)).standalone();
         let Paint::Gradient(gp) = g.appearance.fill_paint() else { panic!("a gradient") };
         assert!(gp.swatch.is_none() && gp.gradient.stops.iter().all(|s| s.swatch.is_none() && s.tint == 1.0));
+    }
+
+    #[test]
+    fn neon_and_glow_styles_are_defined_with_multi_strokes_and_effects() {
+        let lib = builtin_style_library("neon-glow").expect("neon-glow library exists");
+        assert_eq!(lib.name, "Neon & Glow");
+        assert_eq!(lib.len(), 6);
+        let names: Vec<&str> = lib.styles.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, ["Cyan Neon", "Magenta Laser", "Amber Tube", "Electric Lime", "Pulse Violet", "Cobalt Phosphor"]);
+        for g in &lib.styles {
+            let strokes = g.appearance.items.iter().filter(|i| matches!(i, AppearanceItem::Stroke(_))).count();
+            assert!(strokes >= 2, "{} has {} strokes, expected >= 2", g.name, strokes);
+            assert!(!g.appearance.effects.is_empty(), "{} has effects", g.name);
+        }
+        let cyan = lib.style("Cyan Neon").unwrap();
+        assert_eq!(cyan.appearance.effects[0].id, "stylize.dropShadow");
+        let magenta = lib.style("Magenta Laser").unwrap();
+        assert_eq!(magenta.blend, BlendMode::Screen);
+        let pulse = lib.style("Pulse Violet").unwrap();
+        let pulse_fx: Vec<&str> = pulse.appearance.effects.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(pulse_fx, ["stylize.innerGlow", "stylize.outerGlow"]);
+        let cobalt = lib.style("Cobalt Phosphor").unwrap();
+        assert_eq!(cobalt.appearance.effects[0].id, "blur.gaussian");
+    }
+
+    #[test]
+    fn neon_glow_round_trips_through_vcstyles() {
+        let lib = builtin_style_library("neon-glow").unwrap();
+        let text = write(&lib);
+        assert!(sniff(&text));
+        let read_back = read(&text, "Fallback").unwrap();
+        assert_eq!(*lib, read_back);
     }
 }

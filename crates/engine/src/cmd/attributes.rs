@@ -4,16 +4,17 @@
 
 use std::collections::BTreeSet;
 
+use craft_geom::FillRule;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, ImageMap, Node, NodeKind, ObjectAttributes};
-use vectorcraft_geom::FillRule;
 
 use super::overprint::{AttributesInfo, apply_overprint, edit_counted, overprint_jobs};
 use super::path::paths_in;
-use super::*;
+use super::{CommandSpec, NodeId, Result, Session, bad, cmd, has_doc, str_param, targets};
 
-/// How many URLs the Attributes panel's recent list keeps.
-const RECENT_URLS: usize = 10;
+/// How many URLs the Attributes panel's recent list keeps: the most its Panel Options lets the
+/// URL menu list.
+pub const RECENT_URLS: usize = 30;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -22,7 +23,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Attributes",
             [],
             None,
-            "{overprintFill?: bool, overprintStroke?: bool (aimed as object.setOverprint's fill and stroke, item? too), showCenter?: bool (the canvas shows the selected object's centre point), imageMap?: \"none\"|\"rectangle\"|\"polygon\", url?: string (\"\" removes it; SVG export links the object), note?: string, ids?} set the Attributes panel's values on ids or the selection, as one undo step; a URL given joins the recent URLs (attributes.info) → {changed: objects}",
+            "{overprintFill?: bool, overprintStroke?: bool (aimed as object.setOverprint's fill and stroke, item? too), showCenter?: bool (the canvas shows the selected object's centre point), imageMap?: \"none\"|\"rectangle\"|\"polygon\", url?: string (\"\" removes it; SVG, PDF and .ai export link the object), note?: string, ids?|id?, item?: appearance item index|null, target?: \"object\"|\"contents\"} set the Attributes panel's values on ids or the selection, as one undo step (while an object of a dynamic symbol instance's art is selected, without ids or id: imageMap, url and note change the instance's, and overprintFill, overprintStroke and showCenter are refused); a URL given joins the recent URLs (attributes.info, newest first, at most 30) → {changed: objects}",
             has_doc,
             set
         ),
@@ -31,7 +32,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Fill Rule",
             [],
             None,
-            "{rule: \"nonZero\"|\"evenOdd\", ids?} the fill rule of the paths and compound paths in ids or the selection (groups: those inside), as one undo step → {changed}",
+            "{rule: \"nonZero\"|\"evenOdd\", ids?|id?} the fill rule of the paths and compound paths in ids or the selection (groups: those inside), as one undo step → {changed}",
             has_doc,
             set_fill_rule
         ),
@@ -69,16 +70,26 @@ fn ruled<'a>(n: &'a Node, out: &mut Vec<(&'a Node, FillRule)>) {
     }
 }
 
+/// A directly selected compound member fills with its compound's rule. Its other attributes
+/// and path direction still belong to the member itself.
+fn fill_rule_owner(d: &Document, id: NodeId) -> Option<&Node> {
+    let n = d.node(id)?;
+    match d.parent_of(id).and_then(|parent| d.node(parent)) {
+        Some(parent) if matches!(parent.kind, NodeKind::Compound { .. }) => Some(parent),
+        _ => Some(n),
+    }
+}
+
 /// The Attributes panel's values of `info.ids` beyond overprinting.
 pub(super) fn fill_info(d: &Document, info: &mut AttributesInfo) {
     let nodes: Vec<&Node> = info.ids.iter().filter_map(|id| d.node(*id)).collect();
-    let attrs = || nodes.iter().map(|n| n.attrs.as_deref().cloned().unwrap_or_default());
+    let attrs = || nodes.iter().map(|n| n.extras().attrs.as_deref().cloned().unwrap_or_default());
     info.show_center = same(nodes.iter().map(|n| n.shows_center()));
     info.image_map = same(attrs().map(|a| a.image_map));
     info.url = same(attrs().map(|a| a.url));
     info.note = same(attrs().map(|a| a.note));
     let mut all = vec![];
-    nodes.iter().for_each(|n| ruled(n, &mut all));
+    nodes.iter().filter_map(|n| fill_rule_owner(d, n.id)).for_each(|n| ruled(n, &mut all));
     info.fill_rule = same(all.into_iter().map(|(_, r)| r));
     let paths = paths_in(d, &info.ids);
     let subpaths = paths.iter().filter_map(|id| d.node(*id)?.path_data()).flat_map(|p| &p.subpaths);
@@ -116,7 +127,7 @@ impl Edits {
 
     /// `n`'s attributes with the edits applied (Show Center kept only where it isn't the default).
     fn apply(&self, n: &Node) -> ObjectAttributes {
-        let mut a = n.attrs.as_deref().cloned().unwrap_or_default();
+        let mut a = n.extras().attrs.as_deref().cloned().unwrap_or_default();
         if let Some(v) = self.show_center {
             a.show_center = (v != n.shows_center_by_default()).then_some(v);
         }
@@ -133,22 +144,43 @@ impl Edits {
     }
 }
 
+/// The instance whose art holds the object selected with Direct Selection
+/// ([`super::brushsym::selected_part`]) when `p` names no objects: its note, URL and image map are the ones the
+/// Attributes panel shows and changes.
+/// The `item` and `target` params are checked as with any other selection, though they aim nothing here.
+pub(super) fn picked_instance(s: &Session, p: &Value, cmd: &str) -> Result<Option<NodeId>> {
+    if super::named_ids(p)?.is_some() {
+        return Ok(None);
+    }
+    let Some((instance, _)) = super::brushsym::selected_part(s)? else { return Ok(None) };
+    super::appearance::item_target(s, p, cmd)?;
+    Ok(Some(instance))
+}
+
 fn set(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "attributes.set";
-    let jobs = overprint_jobs(s, p, C, ["overprintFill", "overprintStroke"])?;
+    let part = picked_instance(s, p, C)?;
+    // Overprint and Show Center belong to the picked object itself, which only its paint changes for.
+    if part.is_some() && ["overprintFill", "overprintStroke", "showCenter"].iter().any(|k| p.get(*k).is_some()) {
+        return Err(super::brushsym::part_only());
+    }
+    let jobs = if part.is_some() { vec![] } else { overprint_jobs(s, p, C, ["overprintFill", "overprintStroke"])? };
     let edits = Edits::parse(p)?;
     if jobs.is_empty() && edits.is_empty() {
         return Err(bad(C, "give overprintFill, overprintStroke, showCenter, imageMap, url or note"));
     }
-    let ids = targets(s, p)?;
-    let changed = edit_counted(s, "Attributes", |d| {
-        let mut changed = BTreeSet::new();
-        apply_overprint(d, &jobs, C, &mut changed)?;
+    let ids = match part {
+        Some(instance) => vec![instance],
+        None => targets(s, p)?,
+    };
+    let mut changed = BTreeSet::new();
+    edit_counted(s, "Attributes", |d| {
+        let kept = apply_overprint(d, &jobs, C, &mut changed)?;
         if !edits.is_empty() {
             for id in &ids {
                 let Some(n) = d.node(*id) else { continue };
                 let new = edits.apply(n);
-                if new != n.attrs.as_deref().cloned().unwrap_or_default()
+                if new != n.extras().attrs.as_deref().cloned().unwrap_or_default()
                     && let Some(n) = d.node_mut(*id)
                 {
                     n.edit_attrs(|a| *a = new);
@@ -156,14 +188,14 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
         }
-        Ok(changed.len())
+        Ok(changed.len() + usize::from(kept))
     })?;
     if let Some(url) = edits.url.filter(|u| !u.is_empty() && !ids.is_empty()) {
         s.recent_urls.retain(|u| *u != url);
         s.recent_urls.insert(0, url);
         s.recent_urls.truncate(RECENT_URLS);
     }
-    Ok(json!({ "changed": changed }))
+    Ok(json!({ "changed": changed.len() }))
 }
 
 fn set_fill_rule(s: &mut Session, p: &Value) -> Result<Value> {
@@ -172,7 +204,7 @@ fn set_fill_rule(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = targets(s, p)?;
     let changed = edit_counted(s, "Fill Rule", |d| {
         let mut all = vec![];
-        ids.iter().filter_map(|id| d.node(*id)).for_each(|n| ruled(n, &mut all));
+        ids.iter().filter_map(|id| fill_rule_owner(d, *id)).for_each(|n| ruled(n, &mut all));
         let todo: BTreeSet<_> = all.into_iter().filter(|(_, r)| *r != rule).map(|(n, _)| n.id).collect();
         for id in &todo {
             if let Some(NodeKind::Path { rule: r, .. } | NodeKind::Compound { rule: r, .. }) = d.node_mut(*id).map(|n| &mut n.kind) {

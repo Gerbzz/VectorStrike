@@ -1,6 +1,26 @@
-//! Colour reduction and noise removal.
+//! Colour reduction and noise removal. Colours are compared in Oklab, where equal distances look
+//! equally different.
 
-use crate::{Mode, Palette, Raster, TraceParams};
+use crate::{Mode, Palette, Raster, TraceParams, parallel_map};
+
+mod cut_edge;
+mod denoise;
+mod palette;
+mod rare;
+
+use cut_edge::{choosing_pixels, compact, settled, settled_wide, settles_wide};
+pub(crate) use cut_edge::{continuous_tone, settle_cut_edges};
+pub use denoise::denoise;
+#[cfg(test)]
+pub(crate) use denoise::denoise_keeping;
+pub(crate) use denoise::{Source, denoise_nearest};
+pub use palette::FULL_TONE_MAX;
+use palette::{Bin, HistKey, TracedAs, Used, color_palette, flat_count, flat_palette, kmeans_1d, labs, nearest_1d, nearest_lab, nearest_library};
+#[cfg(test)]
+pub(crate) use palette::{LIBRARY_COMPARISONS, SWATCH_LOOKUPS};
+#[cfg(test)]
+pub(crate) use rare::kept_rare;
+use rare::{rare_colours, refine_around};
 
 /// Label of a transparent (untraced) pixel.
 pub const TRANSPARENT: u16 = u16::MAX;
@@ -13,12 +33,24 @@ pub struct Quantized {
     pub palette: Vec<[u8; 3]>,
 }
 
-fn luma(p: [u8; 4]) -> u8 {
+/// A pixel's gray (Rec. 601 luma): what Grayscale traces it as.
+pub(crate) fn luma(p: [u8; 4]) -> u8 {
     ((p[0] as u32 * 299 + p[1] as u32 * 587 + p[2] as u32 * 114 + 500) / 1000) as u8
 }
 
-/// Reduce `img` to a palette according to `params.mode`.
+/// Reduce `img` to a palette according to `params.mode`. A raster whose bytes are not
+/// `width * height * 4` (its fields are public) has no pixels to reduce: no labels, no palette.
 pub fn quantize(img: &Raster, params: &TraceParams) -> Quantized {
+    let want = (img.width as usize).checked_mul(img.height as usize).and_then(|n| n.checked_mul(4));
+    if want != Some(img.rgba.len()) {
+        return Quantized { labels: vec![], palette: vec![] };
+    }
+    quantize_keeping(img, params).0
+}
+
+/// [`quantize`], and the palette colours that are rare but kept on purpose (see [`rare_colours`]):
+/// noise removal must not erase their regions.
+pub(crate) fn quantize_keeping(img: &Raster, params: &TraceParams) -> (Quantized, Vec<[u8; 3]>) {
     let px = img.rgba.as_chunks::<4>().0.iter().map(|c| [c[0], c[1], c[2], c[3]]);
     match params.mode {
         Mode::BlackAndWhite => {
@@ -34,15 +66,25 @@ pub fn quantize(img: &Raster, params: &TraceParams) -> Quantized {
                     }
                 })
                 .collect();
-            Quantized { labels, palette: vec![[255, 255, 255], [0, 0, 0]] }
+            (Quantized { labels, palette: vec![[255, 255, 255], [0, 0, 0]] }, vec![])
         }
         Mode::Grayscale => {
-            let mut hist = [0u64; 256];
-            for p in img.rgba.as_chunks::<4>().0 {
-                if p[3] >= 128 {
-                    hist[luma([p[0], p[1], p[2], p[3]]) as usize] += 1;
+            // The pixels that choose the grays: the opaque ones, except the semi-transparent ones
+            // along the cut edge (see `choosing_pixels`).
+            let choose = choosing_pixels(img, true);
+            let own = own_colours(img);
+            let own_choosing = own_colours_among(img, &choose);
+            let histogram = |only_own: bool| {
+                let mut hist = [0u64; 256];
+                for ((p, &f), &c) in img.rgba.as_chunks::<4>().0.iter().zip(&own_choosing).zip(&choose) {
+                    if p[3] >= 128 && c && (f || !only_own) {
+                        hist[luma([p[0], p[1], p[2], p[3]]) as usize] += 1;
+                    }
                 }
-            }
+                hist
+            };
+            let (every, calm) = (histogram(false), histogram(true));
+            let hist = if palette_from_own(calm.iter().sum::<u64>() as f64, every.iter().sum::<u64>() as f64) { calm } else { every };
             let levels = kmeans_1d(&hist, params.colors.clamp(2, 256) as usize);
             let mut lut = [0u16; 256];
             for (v, slot) in lut.iter_mut().enumerate() {
@@ -53,386 +95,403 @@ pub fn quantize(img: &Raster, params: &TraceParams) -> Quantized {
                 let g = l.round().clamp(0.0, 255.0) as u8;
                 [g, g, g]
             });
-            compact(labels, palette.collect())
+            let q = merge_mixed(compact(labels, palette.collect()), img.width as usize, img.height as usize, &[], Alike::Rgb);
+            (if settles_wide(params) { settled_wide(q, img, &own, true) } else { settled(q, img, &own) }, vec![])
         }
         // Logo mode traces without quantising; asked directly, it quantises like Color.
         Mode::Color | Mode::Logo => {
-            // 15-bit colour histogram with per-bin sums (exact bin means).
-            let mut bins: Vec<Bin> = vec![Bin::default(); 1 << 15];
-            for p in img.rgba.as_chunks::<4>().0 {
+            // 15-bit colour histogram with per-bin sums (exact bin means), fitted to the image's
+            // range per channel so that close tones (a dark, low-contrast photo) stay apart.
+            let hk = HistKey::new(img);
+            let pixels = img.rgba.as_chunks::<4>().0;
+            // The pixels that choose the colors: the opaque ones, except the semi-transparent ones
+            // along the cut edge (see `choosing_pixels`).
+            let choose = choosing_pixels(img, false);
+            let own = own_colours(img);
+            let own_choosing = own_colours_among(img, &choose);
+            let (mut all, mut every, mut calm) = (vec![Bin::default(); 1 << 15], vec![Bin::default(); 1 << 15], vec![Bin::default(); 1 << 15]);
+            for ((p, &f), &c) in pixels.iter().zip(&own_choosing).zip(&choose) {
                 if p[3] >= 128 {
-                    let b = &mut bins[key(p[0], p[1], p[2])];
-                    b.n += 1;
-                    b.sum[0] += p[0] as u64;
-                    b.sum[1] += p[1] as u64;
-                    b.sum[2] += p[2] as u64;
-                }
-            }
-            let used: Vec<Used> = bins.iter().enumerate().filter(|(_, b)| b.n > 0).map(|(i, b)| (i, b.mean(), b.n as f64)).collect();
-            let centers = color_palette(&used, params);
-            let mut lut = vec![0u16; 1 << 15];
-            for (i, c, _) in &used {
-                lut[*i] = nearest_rgb(&centers, *c) as u16;
-            }
-            let labels = px.map(|p| if p[3] < 128 { TRANSPARENT } else { lut[key(p[0], p[1], p[2])] }).collect();
-            let palette = centers.iter().map(|c| [c[0].round() as u8, c[1].round() as u8, c[2].round() as u8]).collect();
-            compact(labels, palette)
-        }
-    }
-}
-
-/// Drop unused palette entries and merge duplicates.
-fn compact(mut labels: Vec<u16>, palette: Vec<[u8; 3]>) -> Quantized {
-    let mut used = vec![false; palette.len()];
-    for &l in &labels {
-        if l != TRANSPARENT {
-            used[l as usize] = true;
-        }
-    }
-    let mut remap = vec![0u16; palette.len()];
-    let mut out: Vec<[u8; 3]> = vec![];
-    for (i, c) in palette.iter().enumerate() {
-        if !used[i] {
-            continue;
-        }
-        remap[i] = match out.iter().position(|o| o == c) {
-            Some(j) => j as u16,
-            None => {
-                out.push(*c);
-                (out.len() - 1) as u16
-            }
-        };
-    }
-    for l in &mut labels {
-        if *l != TRANSPARENT {
-            *l = remap[*l as usize];
-        }
-    }
-    Quantized { labels, palette: out }
-}
-
-#[derive(Clone, Copy, Default)]
-struct Bin {
-    n: u64,
-    sum: [u64; 3],
-}
-
-impl Bin {
-    fn mean(&self) -> [f64; 3] {
-        let n = self.n.max(1) as f64;
-        [self.sum[0] as f64 / n, self.sum[1] as f64 / n, self.sum[2] as f64 / n]
-    }
-}
-
-fn key(r: u8, g: u8, b: u8) -> usize {
-    ((r as usize >> 3) << 10) | ((g as usize >> 3) << 5) | (b as usize >> 3)
-}
-
-fn nearest_1d(levels: &[f64], v: f64) -> usize {
-    let mut best = (f64::INFINITY, 0);
-    for (i, &l) in levels.iter().enumerate() {
-        let d = (l - v).abs();
-        if d < best.0 {
-            best = (d, i);
-        }
-    }
-    best.1
-}
-
-/// 1-D k-means over a 256-bin histogram (Lloyd iterations, evenly spaced start).
-fn kmeans_1d(hist: &[u64; 256], k: usize) -> Vec<f64> {
-    let lo = hist.iter().position(|&n| n > 0).unwrap_or(0) as f64;
-    let hi = hist.iter().rposition(|&n| n > 0).unwrap_or(255) as f64;
-    let mut levels: Vec<f64> = (0..k).map(|i| if k == 1 { lo } else { lo + (hi - lo) * i as f64 / (k - 1) as f64 }).collect();
-    for _ in 0..20 {
-        let mut sum = vec![0.0; k];
-        let mut cnt = vec![0.0; k];
-        for (v, &n) in hist.iter().enumerate() {
-            if n > 0 {
-                let j = nearest_1d(&levels, v as f64);
-                sum[j] += v as f64 * n as f64;
-                cnt[j] += n as f64;
-            }
-        }
-        let mut moved = false;
-        for j in 0..k {
-            if cnt[j] > 0.0 {
-                let m = sum[j] / cnt[j];
-                moved |= (m - levels[j]).abs() > 0.01;
-                levels[j] = m;
-            }
-        }
-        if !moved {
-            break;
-        }
-    }
-    levels
-}
-
-fn dist2(a: [f64; 3], b: [f64; 3]) -> f64 {
-    // Slightly perceptual weights.
-    let (dr, dg, db) = (a[0] - b[0], a[1] - b[1], a[2] - b[2]);
-    2.0 * dr * dr + 4.0 * dg * dg + 3.0 * db * db
-}
-
-fn nearest_rgb(centers: &[[f64; 3]], c: [f64; 3]) -> usize {
-    let mut best = (f64::INFINITY, 0);
-    for (i, &m) in centers.iter().enumerate() {
-        let d = dist2(m, c);
-        if d < best.0 {
-            best = (d, i);
-        }
-    }
-    best.1
-}
-
-/// The most colours Full Tone (and Automatic on continuous-tone images) makes.
-pub const FULL_TONE_MAX: usize = 256;
-
-/// A histogram bin in use: its index, mean colour and pixel count.
-type Used = (usize, [f64; 3], f64);
-
-/// Color mode's palette for the histogram bins `used`, as `params.palette` asks.
-fn color_palette(used: &[Used], params: &TraceParams) -> Vec<[f64; 3]> {
-    let k = params.colors.clamp(2, 256) as usize;
-    let detail = (params.color_detail / 100.0).clamp(0.0, 1.0);
-    // Full Tone: split until no colour box is wider than 96 (few colours) … 8 (many) levels per
-    // channel, which is one histogram bin.
-    let full_tone = || refine(used, centers(&median_cut(used, FULL_TONE_MAX, 96.0 - 88.0 * detail)));
-    match params.palette {
-        Palette::Limited => kmeans_rgb(used, k),
-        Palette::FullTone => full_tone(),
-        Palette::Automatic => match flat_colors(used, detail) {
-            Some(n) => kmeans_rgb(used, n),
-            None => full_tone(),
-        },
-        Palette::DocumentLibrary if !params.swatches.is_empty() => library_colors(used, &params.swatches, k),
-        // No library colours to use: as Limited.
-        Palette::DocumentLibrary => kmeans_rgb(used, k),
-    }
-}
-
-/// Automatic: how many colours flat art is made of, or `None` for continuous tone (photos,
-/// gradients). Flat art has most of its pixels in a few tight colours (anti-aliased edges and
-/// noise aside): the bins holding 90% of the pixels are few, and each colour's pixels sit mostly
-/// in one bin. `detail` (0–1) lets smaller colour areas count as colours of their own.
-fn flat_colors(used: &[Used], detail: f64) -> Option<usize> {
-    let total: f64 = used.iter().map(|u| u.2).sum();
-    if total <= 0.0 {
-        return Some(2);
-    }
-    let mut by_count: Vec<&Used> = used.iter().collect();
-    by_count.sort_by(|a, b| b.2.total_cmp(&a.2));
-    let mut covered = 0.0;
-    let main = by_count
-        .iter()
-        .take_while(|u| {
-            let before = covered;
-            covered += u.2;
-            before < 0.9 * total
-        })
-        .count();
-    if main > FLAT_BINS {
-        return None;
-    }
-    let boxes = median_cut(used, 64, 24.0);
-    let min_share = (0.04 - 0.035 * detail) * total;
-    let colours: Vec<&ColorBox> = boxes.iter().filter(|b| b.weight >= min_share).collect();
-    let weight: f64 = colours.iter().map(|b| b.weight).sum();
-    let peaks: f64 = colours.iter().map(|b| b.peak).sum();
-    (weight >= 0.9 * total && peaks >= 0.5 * weight && colours.len() <= 32).then_some(colours.len().max(2))
-}
-
-/// The most histogram bins flat art's main colours spread over (a few bins per colour).
-const FLAT_BINS: usize = 96;
-
-/// Document Library: the `k` swatches (at most) that the most pixels are nearest to.
-fn library_colors(used: &[Used], swatches: &[[u8; 3]], k: usize) -> Vec<[f64; 3]> {
-    let mut all: Vec<[f64; 3]> = vec![];
-    for s in swatches {
-        let c = s.map(f64::from);
-        if !all.contains(&c) {
-            all.push(c);
-        }
-    }
-    let mut weight = vec![0.0; all.len()];
-    for (_, c, n) in used {
-        if let Some(w) = weight.get_mut(nearest_rgb(&all, *c)) {
-            *w += n;
-        }
-    }
-    let mut order: Vec<usize> = (0..all.len()).collect();
-    order.sort_by(|a, b| weight[*b].total_cmp(&weight[*a]).then(a.cmp(b)));
-    order.into_iter().take(k.max(1)).filter_map(|i| all.get(i).copied()).collect()
-}
-
-/// A median-cut box: its weighted mean colour, pixel count and the pixel count of its heaviest bin.
-struct ColorBox {
-    mean: [f64; 3],
-    weight: f64,
-    peak: f64,
-}
-
-fn centers(boxes: &[ColorBox]) -> Vec<[f64; 3]> {
-    boxes.iter().map(|b| b.mean).collect()
-}
-
-/// Median cut to `k` colours, then weighted k-means refinement over histogram bins.
-fn kmeans_rgb(used: &[Used], k: usize) -> Vec<[f64; 3]> {
-    refine(used, centers(&median_cut(used, k, 0.0)))
-}
-
-/// Median cut: repeatedly split the box with the largest weighted extent, while there are fewer
-/// than `k` boxes and some box spans more than `spread` levels of a channel.
-fn median_cut(used: &[Used], k: usize, spread: f64) -> Vec<ColorBox> {
-    if used.is_empty() {
-        return vec![ColorBox { mean: [255.0; 3], weight: 0.0, peak: 0.0 }];
-    }
-    let mut boxes: Vec<Vec<usize>> = vec![(0..used.len()).collect()];
-    while boxes.len() < k {
-        let mut best: Option<(f64, usize, usize)> = None;
-        for (bi, b) in boxes.iter().enumerate() {
-            if b.len() < 2 {
-                continue;
-            }
-            let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-            let mut wsum = 0.0;
-            for &i in b {
-                for ch in 0..3 {
-                    lo[ch] = lo[ch].min(used[i].1[ch]);
-                    hi[ch] = hi[ch].max(used[i].1[ch]);
-                }
-                wsum += used[i].2;
-            }
-            let (ch, range) = (0..3).map(|c| (c, hi[c] - lo[c])).fold((0, -1.0), |a, b| if b.1 > a.1 { b } else { a });
-            if range <= spread.max(0.0) {
-                continue;
-            }
-            let score = range * wsum.sqrt();
-            if best.is_none_or(|x| score > x.0) {
-                best = Some((score, bi, ch));
-            }
-        }
-        let Some((_, bi, ch)) = best else { break };
-        let mut b = boxes.swap_remove(bi);
-        b.sort_by(|x, y| used[*x].1[ch].total_cmp(&used[*y].1[ch]));
-        let total: f64 = b.iter().map(|&i| used[i].2).sum();
-        let mut acc = 0.0;
-        let mut cut = 1;
-        for (j, &i) in b.iter().enumerate() {
-            acc += used[i].2;
-            if acc >= total / 2.0 {
-                cut = (j + 1).clamp(1, b.len() - 1);
-                break;
-            }
-        }
-        let tail = b.split_off(cut);
-        boxes.push(b);
-        boxes.push(tail);
-    }
-    boxes
-        .iter()
-        .map(|b| {
-            let mut s = [0.0; 3];
-            let (mut w, mut peak) = (0.0, 0.0f64);
-            for &i in b {
-                for (acc, v) in s.iter_mut().zip(used[i].1) {
-                    *acc += v * used[i].2;
-                }
-                w += used[i].2;
-                peak = peak.max(used[i].2);
-            }
-            ColorBox { mean: [s[0] / w, s[1] / w, s[2] / w], weight: w, peak }
-        })
-        .collect()
-}
-
-/// Lloyd refinement of `centers` over the bins `used`.
-fn refine(used: &[Used], mut centers: Vec<[f64; 3]>) -> Vec<[f64; 3]> {
-    for _ in 0..12 {
-        let mut sum = vec![[0.0; 3]; centers.len()];
-        let mut cnt = vec![0.0; centers.len()];
-        for (_, c, n) in used {
-            let j = nearest_rgb(&centers, *c);
-            for ch in 0..3 {
-                sum[j][ch] += c[ch] * n;
-            }
-            cnt[j] += n;
-        }
-        let mut moved = 0.0f64;
-        for j in 0..centers.len() {
-            if cnt[j] > 0.0 {
-                let m = [sum[j][0] / cnt[j], sum[j][1] / cnt[j], sum[j][2] / cnt[j]];
-                moved = moved.max(dist2(m, centers[j]));
-                centers[j] = m;
-            }
-        }
-        if moved < 0.25 {
-            break;
-        }
-    }
-    centers
-}
-
-/// Merge 4-connected same-label components smaller than `min_area` pixels into their most common
-/// neighbouring label. Transparent pixels are never relabelled.
-pub fn denoise(labels: &mut [u16], w: usize, h: usize, min_area: usize) {
-    if min_area <= 1 || w == 0 || h == 0 {
-        return;
-    }
-    let mut seen = vec![false; w * h];
-    let mut stack: Vec<usize> = Vec::new();
-    let mut comp: Vec<usize> = Vec::new();
-    let mut neigh: Vec<(u16, u32)> = Vec::new();
-    for start in 0..w * h {
-        if seen[start] || labels[start] == TRANSPARENT {
-            continue;
-        }
-        let l = labels[start];
-        comp.clear();
-        neigh.clear();
-        stack.push(start);
-        seen[start] = true;
-        let mut small = true;
-        while let Some(i) = stack.pop() {
-            if small {
-                comp.push(i);
-                if comp.len() >= min_area {
-                    small = false;
-                }
-            }
-            let (x, y) = (i % w, i / w);
-            let mut visit = |j: usize| {
-                let lj = labels[j];
-                if lj == l {
-                    if !seen[j] {
-                        seen[j] = true;
-                        stack.push(j);
-                    }
-                } else if lj != TRANSPARENT {
-                    match neigh.iter_mut().find(|(n, _)| *n == lj) {
-                        Some(e) => e.1 += 1,
-                        None => neigh.push((lj, 1)),
+                    let k = hk.key(p[0], p[1], p[2]);
+                    all[k].add(p);
+                    if c {
+                        every[k].add(p);
+                        if f {
+                            calm[k].add(p);
+                        }
                     }
                 }
+            }
+            let used =
+                |bins: &[Bin]| -> Vec<Used> { bins.iter().enumerate().filter(|(_, b)| b.n > 0).map(|(i, b)| (i, b.mean(), b.n as f64)).collect() };
+            let (all, every, calm) = (used(&all), used(&every), used(&calm));
+            let count = |u: &[Used]| u.iter().map(|b| b.2).sum::<f64>();
+            let from = if palette_from_own(count(&calm), count(&every)) { &calm } else { &every };
+            // Automatic on flat art: colours too rare for its count, but distinct and drawn as
+            // regions of their own, are added (see `rare_colours`).
+            let detail = (params.color_detail / 100.0).clamp(0.0, 1.0);
+            let flat = if params.palette == Palette::Automatic { flat_count(from, detail) } else { None };
+            let flat_auto = flat.is_some();
+            let mut rare: Vec<[u8; 3]> = vec![];
+            // The picture in the colors `params` asks for, or in one color per clean level when
+            // `levels` is given; fewer come back when it has fewer, or when noise made several of
+            // one (see `merge_mixed`). Also whether `merge_mixed` merged any.
+            let mut reduce = |levels: Option<usize>| {
+                rare.clear();
+                let mut centers = match levels {
+                    Some(n) => flat_palette(from, n),
+                    None => color_palette(from, params),
+                };
+                // The anti-aliasing beside a rare color along the cut edge, with the indexes of
+                // that color and of the color on the other side of it (see `rare_colours`).
+                let mut traced_as: Vec<TracedAs> = vec![];
+                if flat_auto {
+                    let (found, blends) = rare_colours(img, &own_choosing, &choose, &hk, &centers);
+                    if !found.is_empty() {
+                        let common = centers.len();
+                        traced_as = blends;
+                        centers.extend(found);
+                        centers = refine_around(from, centers, common);
+                        rare = centers.iter().skip(common).map(|c| c.map(|v| v.round().clamp(0.0, 255.0) as u8)).collect();
+                    }
+                }
+                let mut lut = vec![0u16; 1 << 15];
+                let center_labs = labs(&centers.iter().copied().chain(traced_as.iter().map(|t| t.0)).collect::<Vec<_>>());
+                let library = params.palette == Palette::DocumentLibrary && !params.swatches.is_empty();
+                let nearest = if library { nearest_library } else { nearest_lab };
+                // Every opaque pixel takes a color, the cut edge's too. A bin takes the color
+                // nearest to the mean of the pixels in it that choose the colors, and a bin with
+                // none of them the color nearest to the mean of all its pixels. A bin nearest to
+                // the anti-aliasing beside a rare color takes that rare color when it is at least
+                // halfway from the color on the other side to it, and that color otherwise.
+                for (i, c, _) in all.iter().chain(&every) {
+                    let n = nearest(&center_labs, oklab(*c));
+                    lut[*i] = n.checked_sub(centers.len()).and_then(|t| traced_as.get(t)).map_or(n, |&(_, rare, other)| {
+                        let (Some(r), Some(o)) = (centers.get(rare), centers.get(other)) else { return rare };
+                        let d2: f64 = (0..3).map(|q| (r[q] - o[q]).powi(2)).sum();
+                        let t = if d2 > 0.0 { (0..3).map(|q| (c[q] - o[q]) * (r[q] - o[q])).sum::<f64>() / d2 } else { 1.0 };
+                        if t >= 0.5 { rare } else { other }
+                    }) as u16;
+                }
+                let labels =
+                    img.rgba.as_chunks::<4>().0.iter().map(|p| if p[3] < 128 { TRANSPARENT } else { lut[hk.key(p[0], p[1], p[2])] }).collect();
+                let palette = centers.iter().map(|c| [c[0].round() as u8, c[1].round() as u8, c[2].round() as u8]).collect();
+                let q = compact(labels, palette);
+                // A swatch library's colours are used as they are. Full Tone's colors merge only when
+                // they look alike (see `Alike`).
+                if library {
+                    return (q, false);
+                }
+                let alike = if params.palette == Palette::FullTone { Alike::Seen } else { Alike::Rgb };
+                let before = q.palette.len();
+                let q = merge_mixed(q, img.width as usize, img.height as usize, &rare, alike);
+                let merged = q.palette.len() < before;
+                (q, merged)
             };
-            if x > 0 {
-                visit(i - 1);
-            }
-            if x + 1 < w {
-                visit(i + 1);
-            }
-            if y > 0 {
-                visit(i - w);
-            }
-            if y + 1 < h {
-                visit(i + w);
+            // Clean levels (see `flat_count`) each take a color unless `merge_mixed` finds two of
+            // them mixed (dithering, or a thin region of a level beside a close one): such a
+            // picture takes the colors median cut counts, with rare colors added.
+            let q = match flat {
+                Some((_, Some(levels))) => match reduce(Some(levels)) {
+                    (q, false) => q,
+                    (_, true) => reduce(None).0,
+                },
+                _ => reduce(None).0,
+            };
+            let q = if settles_wide(params) { settled_wide(q, img, &own, false) } else { settled(q, img, &own) };
+            rare.retain(|c| q.palette.contains(c));
+            (q, rare)
+        }
+    }
+}
+
+/// The opaque pixels whose colour is the picture's own, not a blend: a pixel is a blend when it
+/// lies between the two pixels on opposite sides of it (left and right, above and below, or
+/// across a diagonal) that differ by more than 20 levels, which is what anti-aliasing and blur
+/// leave along an edge. A line one pixel wide is no blend (the pixels on its two sides are alike),
+/// nor is noise.
+fn own_colours(img: &Raster) -> Vec<bool> {
+    let opaque: Vec<bool> = img.rgba.as_chunks::<4>().0.iter().map(|p| p[3] >= 128).collect();
+    own_colours_among(img, &opaque)
+}
+
+/// [`own_colours`] among the pixels that `among` marks: the others are neither own colours nor
+/// the neighbours a pixel is a blend of.
+fn own_colours_among(img: &Raster, among: &[bool]) -> Vec<bool> {
+    own_colours_among_by(img, among, PIXELS_PER_SHARE)
+}
+
+/// [`own_colours_among`], with the rows worked on in bands of about `per_share` pixels (see [`over_rows`]).
+fn own_colours_among_by(img: &Raster, among: &[bool], per_share: usize) -> Vec<bool> {
+    let (w, h) = (img.width as isize, img.height as isize);
+    let px = img.rgba.as_chunks::<4>().0;
+    let at = |x: isize, y: isize| {
+        let i = (x >= 0 && y >= 0 && x < w && y < h).then_some((y * w + x) as usize)?;
+        let p = px.get(i).filter(|_| among.get(i).copied().unwrap_or(false))?;
+        Some([f64::from(p[0]), f64::from(p[1]), f64::from(p[2])])
+    };
+    over_rows(img.width as usize, img.height as usize, per_share, |rows| {
+        let mut out = Vec::with_capacity(rows.len() * img.width as usize);
+        for y in rows.start as isize..rows.end as isize {
+            for x in 0..w {
+                let Some(p) = at(x, y) else {
+                    out.push(false);
+                    continue;
+                };
+                let blend = [(1, 0), (0, 1), (1, 1), (1, -1)].into_iter().any(|(dx, dy)| {
+                    let (Some(a), Some(b)) = (at(x - dx, y - dy), at(x + dx, y + dy)) else { return false };
+                    let d = [0, 1, 2].map(|k| b[k] - a[k]);
+                    let len2: f64 = d.iter().map(|v| v * v).sum();
+                    if len2 <= 400.0 {
+                        return false;
+                    }
+                    let t = (0..3).map(|k| (p[k] - a[k]) * d[k]).sum::<f64>() / len2;
+                    let off2: f64 = (0..3).map(|k| (p[k] - a[k] - t * d[k]).powi(2)).sum();
+                    t > 0.06 && t < 0.94 && off2 < len2 / 16.0
+                });
+                out.push(!blend);
             }
         }
-        if small && let Some(&(to, _)) = neigh.iter().max_by_key(|(n, c)| (*c, u16::MAX - *n)) {
-            for &i in &comp {
-                labels[i] = to;
+        out
+    })
+}
+
+/// About how many pixels one thread works through at a time in the passes over every pixel that
+/// [`over_rows`] spreads over the available cores. A picture of fewer pixels is worked through on
+/// one thread.
+const PIXELS_PER_SHARE: usize = 1 << 16;
+
+/// `f` of each band of rows of a picture `w` pixels wide and `h` rows high, each band about
+/// `per_share` pixels (at least one row), spread over the available cores (one thread on the web),
+/// and the results joined in row order. Each band's result depends only on its rows, so the
+/// joined result is the same however many threads there are. A picture with no pixels gives no
+/// result.
+fn over_rows<R: Send>(w: usize, h: usize, per_share: usize, f: impl Fn(std::ops::Range<usize>) -> Vec<R> + Sync) -> Vec<R> {
+    if w == 0 || h == 0 {
+        return Vec::new();
+    }
+    let rows = (per_share / w.max(1)).max(1);
+    let bands: Vec<std::ops::Range<usize>> = (0..h).step_by(rows).map(|y| y..(y + rows).min(h)).collect();
+    if bands.len() <= 1 {
+        return bands.into_iter().flat_map(&f).collect();
+    }
+    parallel_map(&bands, |rows| f(rows.clone())).into_iter().flatten().collect()
+}
+
+/// Whether the palette is made from the picture's own colours alone (`own` of `all` opaque
+/// pixels), so that the blends along edges take none of its colours. A picture with next to none
+/// is all soft edges: there every pixel counts.
+fn palette_from_own(own: f64, all: f64) -> bool {
+    own >= 0.05 * all && own >= 16.0
+}
+
+/// sRGB (0–255) to Oklab × 100 (Björn Ottosson, "A perceptual color space for image processing",
+/// 2020): equal distances look equally different, and 2 or 3 is about the least one sees.
+fn oklab(c: [f64; 3]) -> [f64; 3] {
+    let lin = c.map(|v| {
+        let v = (v / 255.0).clamp(0.0, 1.0);
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    });
+    let l = (0.412_221_470_8 * lin[0] + 0.536_332_536_3 * lin[1] + 0.051_445_992_9 * lin[2]).cbrt();
+    let m = (0.211_903_498_2 * lin[0] + 0.680_699_545_1 * lin[1] + 0.107_396_956_6 * lin[2]).cbrt();
+    let s = (0.088_302_461_9 * lin[0] + 0.281_718_837_6 * lin[1] + 0.629_978_700_5 * lin[2]).cbrt();
+    [
+        100.0 * (0.210_454_255_3 * l + 0.793_617_785 * m - 0.004_072_046_8 * s),
+        100.0 * (1.977_998_495_1 * l - 2.428_592_205 * m + 0.450_593_709_9 * s),
+        100.0 * (0.025_904_037_1 * l + 0.782_771_766_2 * m - 0.808_675_766 * s),
+    ]
+}
+
+/// [`oklab`] of each palette color.
+pub(crate) fn palette_labs(palette: &[[u8; 3]]) -> Vec<[f64; 3]> {
+    palette.iter().map(|c| oklab(c.map(f64::from))).collect()
+}
+
+/// [`oklab`] of an sRGB colour, for the tests.
+#[cfg(test)]
+pub(crate) fn tests_oklab(c: [u8; 3]) -> [f64; 3] {
+    oklab(c.map(f64::from))
+}
+
+/// Which colors [`merge_mixed`] takes for one color that noise split.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Alike {
+    /// Close in RGB: under 30 levels apart and thoroughly mixed, or under 12 and mixed in patches.
+    /// Used for Grayscale and for every Color palette but Full Tone (Automatic included).
+    Rgb,
+    /// Close to the eye: under [`FULL_TONE_ALIKE`] apart in Oklab and thoroughly mixed, or under
+    /// [`FULL_TONE_PATCHES`] and mixed in patches (compression blocks). Full Tone's neighboring tones
+    /// of a smooth photo are about as close in RGB as noise makes one color, and mixed along their
+    /// soft border, so the RGB test would take most of them for one color.
+    Seen,
+}
+
+/// How far apart (Oklab × 100) two thoroughly mixed Full Tone colors may lie and still be merged
+/// as one color that noise split: a little more than the least difference one sees (see [`oklab`]).
+const FULL_TONE_ALIKE: f64 = 5.0;
+
+/// How far apart (Oklab × 100) two Full Tone colors mixed in patches may lie and still be merged:
+/// the blocks of one flat color that compression shifted by a few levels each.
+const FULL_TONE_PATCHES: f64 = 1.5;
+
+/// `q` with the colours that noise made of one colour merged, largest mix first.
+///
+/// Asked for more colours than a picture has, k-means splits a flat colour along its noise, and
+/// the two halves would trace as specks of one all over the other. Such halves are close and
+/// thoroughly mixed: the pixels of the lesser one have, on average, more than half a neighbour of
+/// the other each; or they are closer still and mixed in patches (compression blocks). The bands
+/// of a gradient are close too, but each keeps to itself and they stay apart. The colours in
+/// `keep` merge with none. Close is under 30 RGB levels apart for thoroughly mixed colours and
+/// under 12 for patches with [`Alike::Rgb`], and in Oklab under [`FULL_TONE_ALIKE`] and
+/// [`FULL_TONE_PATCHES`] with [`Alike::Seen`].
+fn merge_mixed(q: Quantized, w: usize, h: usize, keep: &[[u8; 3]], alike: Alike) -> Quantized {
+    let k = q.palette.len();
+    // A rare colour kept on purpose (see `rare_colours`) is distinct by choice: it merges with none.
+    let kept: Vec<bool> = q.palette.iter().map(|c| keep.contains(c)).collect();
+    if k < 2 || q.labels.len() != w * h {
+        return q;
+    }
+    // How many pixels each colour has, and how many neighbouring pairs each pair of colours.
+    let mut count = vec![0.0f64; k];
+    let mut touch = vec![0.0f64; k * k];
+    let label = |i: usize| q.labels.get(i).map(|&l| l as usize).filter(|&l| l < k);
+    for i in 0..w * h {
+        let Some(a) = label(i) else { continue };
+        count[a] += 1.0;
+        for j in [(i % w + 1 < w).then_some(i + 1), (i + w < w * h).then_some(i + w)].into_iter().flatten() {
+            if let Some(b) = label(j).filter(|&b| b != a) {
+                touch[a * k + b] += 1.0;
+                touch[b * k + a] += 1.0;
             }
         }
+    }
+    let mut color: Vec<[f64; 3]> = q.palette.iter().map(|c| c.map(f64::from)).collect();
+    // Each colour in Oklab, for `Alike::Seen`, worked out once and again only for a colour that
+    // takes in another.
+    let mut lab: Vec<[f64; 3]> = if alike == Alike::Seen { color.iter().map(|&c| oklab(c)).collect() } else { vec![] };
+    let seen_apart = |lab: &[[f64; 3]], a: usize, b: usize| match (lab.get(a), lab.get(b)) {
+        (Some(la), Some(lb)) => (0..3).map(|c| (la[c] - lb[c]).powi(2)).sum::<f64>().sqrt(),
+        _ => f64::INFINITY,
+    };
+    // Which colour each has merged into (itself when none).
+    let mut into: Vec<usize> = (0..k).collect();
+    loop {
+        let mut best: Option<(f64, usize, usize)> = None;
+        for a in 0..k {
+            for b in a + 1..k {
+                if into[a] != a || into[b] != b || count[a] <= 0.0 || count[b] <= 0.0 || kept[a] || kept[b] {
+                    continue;
+                }
+                let mixed = touch[a * k + b] / count[a].min(count[b]);
+                // Two colours this little mixed merge under neither test.
+                if mixed <= 0.15 {
+                    continue;
+                }
+                let merges = match alike {
+                    Alike::Rgb => {
+                        let apart = (0..3).map(|c| (color[a][c] - color[b][c]).powi(2)).sum::<f64>().sqrt();
+                        mixed > 0.5 && apart < 30.0 || apart < 12.0
+                    }
+                    Alike::Seen => {
+                        let apart = seen_apart(&lab, a, b);
+                        mixed > 0.5 && apart < FULL_TONE_ALIKE || apart < FULL_TONE_PATCHES
+                    }
+                };
+                if merges && best.is_none_or(|x| mixed > x.0) {
+                    best = Some((mixed, a, b));
+                }
+            }
+        }
+        let Some((_, a, b)) = best else { break };
+        color[a] = [0, 1, 2].map(|c| (color[a][c] * count[a] + color[b][c] * count[b]) / (count[a] + count[b]));
+        if let Some(l) = lab.get_mut(a) {
+            *l = oklab(color[a]);
+        }
+        count[a] += count[b];
+        count[b] = 0.0;
+        into[b] = a;
+        for c in 0..k {
+            if c != a && c != b {
+                touch[a * k + c] += touch[b * k + c];
+                touch[c * k + a] = touch[a * k + c];
+            }
+        }
+    }
+    if into.iter().enumerate().all(|(i, &t)| i == t) {
+        return q;
+    }
+    // A colour may have merged into one that merged again: follow each to where it ended up.
+    for i in 0..k {
+        let mut to = into[i];
+        while into[to] != to {
+            to = into[to];
+        }
+        into[i] = to;
+    }
+    let labels = q.labels.iter().map(|&l| into.get(l as usize).map_or(l, |&t| t as u16)).collect();
+    compact(labels, color.iter().map(|c| [c[0].round() as u8, c[1].round() as u8, c[2].round() as u8]).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blend_pixels_are_found_the_same_however_the_picture_is_shared_out() {
+        // Slanted stripes of red and blue, blended over three pixels at each edge, with a little
+        // noise and a band of half-transparent pixels along the bottom. Odd sizes, so that the last
+        // band of rows is short.
+        let (w, h) = (173u32, 97u32);
+        let (red, blue) = ([200.0, 30.0, 40.0], [20.0, 60.0, 180.0]);
+        let img = Raster::from_fn(w, h, |x, y| {
+            let s = (x + y / 2) % 24;
+            let t = f64::from(s.saturating_sub(9).min(3)) / 3.0 - f64::from(s.saturating_sub(21).min(3)) / 3.0;
+            let noise = f64::from((x * 7 + y * 13) % 5) - 2.0;
+            let c = [0, 1, 2].map(|k| (red[k] + t * (blue[k] - red[k]) + noise).clamp(0.0, 255.0) as u8);
+            [c[0], c[1], c[2], if y + 2 >= h { 160 } else { 255 }]
+        });
+        let all = w as usize * h as usize;
+        let opaque: Vec<bool> = img.rgba.as_chunks::<4>().0.iter().map(|p| p[3] >= 128).collect();
+        // One row per share, a few rows per share, and the whole picture as one.
+        let own: Vec<Vec<bool>> = [1, 3 * w as usize + 5, all].iter().map(|&s| own_colours_among_by(&img, &opaque, s)).collect();
+        assert_eq!(own[0].len(), all);
+        assert!(own[0].iter().any(|&o| !o), "the edges have blend pixels");
+        assert!(own.iter().all(|o| *o == own[0]));
+    }
+
+    #[test]
+    fn full_tone_merges_only_mixed_colors_that_look_alike() {
+        // Two colors in a checkerboard: every pixel has four neighbors of the other color.
+        let mixed =
+            |a: [u8; 3], b: [u8; 3]| Quantized { labels: (0..16 * 16).map(|i| ((i % 16 + i / 16) % 2) as u16).collect(), palette: vec![a, b] };
+        let colors = |q: Quantized, alike: Alike| merge_mixed(q, 16, 16, &[], alike).palette.len();
+        // Gray and a greener gray, 22 levels apart (about 6.4 in Oklab): one color in RGB, two that look different.
+        let (gray, green) = ([128, 128, 128], [128, 150, 128]);
+        assert_eq!(colors(mixed(gray, green), Alike::Rgb), 1);
+        assert_eq!(colors(mixed(gray, green), Alike::Seen), 2);
+        // Two grays 3 levels apart (about 1 in Oklab): one color either way.
+        assert_eq!(colors(mixed(gray, [131; 3]), Alike::Rgb), 1);
+        assert_eq!(colors(mixed(gray, [131; 3]), Alike::Seen), 1);
+        // Side by side, not mixed: two colors either way.
+        let halves = Quantized { labels: (0..16 * 16).map(|i| u16::from(i % 16 >= 8)).collect(), palette: vec![[128; 3], [131; 3]] };
+        assert_eq!(colors(halves.clone(), Alike::Rgb), 2);
+        assert_eq!(colors(halves, Alike::Seen), 2);
+        // In 8 × 8 blocks, mixed in patches: grays 3 levels apart merge either way; grays 6 levels
+        // apart (about 10 in RGB, more than 1.5 in Oklab) merge only in RGB.
+        let blocks =
+            |b: [u8; 3]| Quantized { labels: (0..16 * 16).map(|i| ((i % 16 / 8 + i / 16 / 8) % 2) as u16).collect(), palette: vec![gray, b] };
+        assert_eq!(colors(blocks([131; 3]), Alike::Rgb), 1);
+        assert_eq!(colors(blocks([131; 3]), Alike::Seen), 1);
+        assert_eq!(colors(blocks([134; 3]), Alike::Rgb), 1);
+        assert_eq!(colors(blocks([134; 3]), Alike::Seen), 2);
+    }
+
+    #[test]
+    fn a_picture_with_no_pixels_is_not_shared_out() {
+        // No band for each of the rows of a picture with no columns, however many rows it has.
+        assert!(over_rows(0, usize::MAX, PIXELS_PER_SHARE, |_| vec![0u8]).is_empty());
+        assert!(over_rows(5, 0, PIXELS_PER_SHARE, |_| vec![0u8]).is_empty());
+        let img = Raster::new(0, u32::MAX, vec![]).unwrap();
+        assert!(own_colours_among(&img, &[]).is_empty());
     }
 }

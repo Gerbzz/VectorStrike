@@ -1,4 +1,5 @@
-//! JPEG Options: colour model, coding method, scans, profile and image maps.
+//! JPEG Options: colour model, coding method, scans, profile and image maps; JPEG files named
+//! `.jpe`, `.jfif`, `.jfi` and `.jif` open and place.
 
 use serde_json::{Value, json};
 
@@ -84,6 +85,99 @@ fn image_maps_list_the_objects_with_a_url() {
     assert_eq!(r["linked"][0], dir.join("pic.html").to_string_lossy().as_ref());
     assert!(std::fs::read_to_string(dir.join("pic.html")).unwrap().contains("src=\"pic.jpeg\""));
     let _ = std::fs::remove_dir_all(dir);
+    // A document portal folder keeps only the answered name: the map beside the image is refused,
+    // and the message names the image map among the options to change.
+    let portal = "/run/user/1000/doc/a1b2c3d4/pic.jpeg";
+    let error = s.execute("document.export", &json!({"path": portal, "imageMap": "client"})).unwrap_err().to_string();
+    assert!(error.contains("only “pic.jpeg”") && error.contains("1 other file ") && error.contains("an image map"), "{error}");
+    assert!(error.contains("change the options so that the export writes only “pic.jpeg”"), "{error}");
     // One file only: Export for Screens can't add the map.
     assert!(s.execute("document.exportForScreens", &json!({"formats": [{"format": "jpg", "imageMap": "client"}]})).is_err());
+}
+
+/// The area of a symbol instance covers its symbol's art, the strokes in it included, as the area of
+/// the same art outside a symbol does. So does the area of a group that holds the instance.
+#[test]
+fn an_image_map_area_covers_the_art_of_a_symbol_instance() {
+    let mut s = session();
+    // The box of 10 × 10 pt with a 4 pt stroke paints from 2 pt outside its path.
+    s.execute("shape.rectangle", &json!({"x": 20, "y": 15, "width": 10, "height": 10})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 4})).unwrap();
+    let area = |s: &mut Session, url: &str| {
+        s.execute("attributes.set", &json!({"url": url, "imageMap": "rectangle"})).unwrap();
+        let r = s.execute("document.export", &json!({"format": "jpg", "imageMap": "server"})).unwrap();
+        let map = String::from_utf8(b64(&r["linked"][0])).unwrap();
+        let start = format!("rect {url} ");
+        map.lines().find_map(|l| l.strip_prefix(start.as_str())).unwrap_or_else(|| panic!("no area for {url}: {map}")).to_owned()
+    };
+    let plain = area(&mut s, "https://example.com/path");
+    assert_eq!(plain, "18,13 32,27");
+    s.execute("symbol.new", &json!({"name": "Box"})).unwrap();
+    assert_eq!(area(&mut s, "https://example.com/instance"), plain, "the instance");
+    s.execute("object.group", &json!({})).unwrap();
+    assert_eq!(area(&mut s, "https://example.com/group"), plain, "a group of the instance");
+}
+
+/// An image map links to web, mail and relative URLs, and leaves out an object with a `javascript:`,
+/// `vbscript:`, `data:` or `file:` URL, with one warning. With no other link, no map is written.
+#[test]
+fn an_image_map_leaves_out_script_and_file_urls_with_a_warning() {
+    let mut s = session();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap();
+    let export = |s: &mut Session, kind: &str| {
+        let r = s.execute("document.export", &json!({"format": "jpg", "imageMap": kind})).unwrap();
+        let map = r["linked"].as_array().and_then(|l| l.first()).map(|m| String::from_utf8(b64(m)).unwrap());
+        let warned = r["warnings"].as_array().into_iter().flatten().filter(|w| *w == imagemap::LINKS_LEFT_OUT).count();
+        (map, warned)
+    };
+    for kind in ["client", "server"] {
+        for url in ["https://example.com/a", "mailto:a@example.com", "page.html", "#part", "a/b.html?t=1:2"] {
+            s.execute("attributes.set", &json!({"url": url, "imageMap": "rectangle"})).unwrap();
+            let (map, warned) = export(&mut s, kind);
+            assert!(map.is_some_and(|m| m.contains(url)) && warned == 0, "{kind} {url}");
+        }
+        for url in ["javascript:alert(1)", " JavaScript:alert(1)", "java\tscript:alert(1)", "VBScript:x", "data:text/html,x", "file:///etc/passwd"] {
+            s.execute("attributes.set", &json!({"url": url, "imageMap": "rectangle"})).unwrap();
+            assert_eq!(export(&mut s, kind), (None, 1), "{kind} {url:?}");
+        }
+    }
+    // Beside a left-out object, the other links are still written.
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5, "height": 5})).unwrap();
+    s.execute("attributes.set", &json!({"url": "page.html", "imageMap": "rectangle"})).unwrap();
+    let (map, warned) = export(&mut s, "client");
+    let map = map.expect("the map of the other object");
+    assert!(map.contains("href=\"page.html\"") && !map.contains("file:"), "{map}");
+    assert_eq!(warned, 1);
+    // Without an image map there is nothing to warn about.
+    assert_eq!(export(&mut s, "none"), (None, 0));
+}
+
+/// JPEG files named `.jpe`, `.jfif`, `.jfi` or `.jif` open and place as JPEG, in any case; the
+/// dialogs and a drop on the window take them by their extension, the desktop packaging doesn't
+/// associate them, and an export picks JPEG by extension only for `.jpg` and `.jpeg` (an explicit
+/// `format: "jpg"` writes JPEG to any name).
+#[test]
+fn jpe_and_jfif_files_open_and_place() {
+    let mut s = session();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap();
+    let jpg = b64(&s.execute("document.export", &json!({"format": "jpg"})).unwrap());
+    let data = vectorcraft_format::base64_encode(&jpg);
+    for name in ["art.jpe", "ART.JPE", "art.jfif", "ART.JFIF", "art.jfi", "art.Jif"] {
+        assert_eq!(readable_format_for_name(name).map(|f| f.id), Some("jpg"), "{name}");
+        let r = s.execute("document.open", &json!({"name": name, "dataBase64": data})).unwrap();
+        assert_eq!((&r["format"], &r["warnings"]), (&json!("jpg"), &json!([])), "{name}: {r}");
+        s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+        let r = s.execute("file.place", &json!({"name": name, "dataBase64": data})).unwrap();
+        assert_eq!((&r["format"], r["ids"].as_array().map(Vec::len)), (&json!("jpg"), Some(1)), "{name}: {r}");
+    }
+    let jpeg = ("JPEG", &["jpg", "jpeg", "jpe", "jfif", "jfi", "jif"][..]);
+    assert!(open_filters().any(|f| f == jpeg) && place_filters().any(|f| f == jpeg));
+    for ext in ["jpe", "jfif", "jfi", "jif"] {
+        assert!(OPEN_EXTS.contains(&ext) && PLACE_EXTS.contains(&ext) && UNASSOCIATED_EXTS.contains(&ext), "{ext}");
+        assert!(!export_extensions().contains(&ext), "{ext}");
+        let path = format!("x.{ext}");
+        assert!(format_for_name(&path).is_none() && writable_format(None, Some(&path)).is_err(), "{ext}");
+        assert_eq!(writable_format(Some("jpg"), Some(&path)).map(|f| f.id), Ok("jpg"), "{ext}");
+        assert!(s.execute("document.export", &json!({"path": path})).is_err(), "{ext}");
+    }
 }

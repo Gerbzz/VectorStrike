@@ -1,0 +1,1187 @@
+//! SVG import keeps what the canvas edits live: `<pattern>` becomes a pattern swatch, `<symbol>`
+//! with `<use>` a symbol and its instances, blurs and drop-shadow chains live effects; and
+//! export → import keeps them.
+
+use craft_svg::tree::draw::resvg;
+use std::sync::Arc;
+
+use craft_geom::{Point, Rect, shapes};
+use serde_json::json;
+use vectorcraft_color::{BlendMode, Color, Paint};
+use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeKind, Shared};
+use vectorcraft_effects::RasterFx;
+use vectorcraft_svg::{ExportOptions, export, import, import_with_report};
+use vectorcraft_testkit::raster::{Image, assert_similar, render_artboard};
+
+fn svg(body: &str) -> String {
+    format!(r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="200" height="120">{body}</svg>"#)
+}
+
+fn open(body: &str) -> (Document, Vec<String>) {
+    import_with_report(&svg(body)).unwrap()
+}
+
+#[test]
+fn decoded_id_selectors_do_not_recolor_bare_ellipses() {
+    for selector in ["circle&#91;id]", "ellipse&#x5b;id]", "circle[id]", "ellipse[id]", "circle[ id ]", r"ellipse[\69 d]"] {
+        let source = svg(&format!(
+            "<style>{selector} {{ fill: red }}</style><circle cx=\"40\" cy=\"50\" r=\"20\"/><ellipse cx=\"100\" cy=\"50\" rx=\"20\" ry=\"10\"/><circle id=\"c\" cx=\"40\" cy=\"100\" r=\"8\"/><ellipse id=\"e\" cx=\"100\" cy=\"100\" rx=\"12\" ry=\"8\"/>"
+        ));
+        let doc = import(&source).unwrap();
+        let actual = render_artboard(&doc);
+        let expected = resvg_render(&source, 200, 120);
+        assert_eq!((actual.width, actual.height), (expected.width, expected.height));
+        for (x, y) in [(40, 50), (100, 50), (40, 100), (100, 100)] {
+            let at = 4 * (y * actual.width + x) as usize;
+            assert_eq!(&actual.rgba[at..at + 4], &expected.rgba[at..at + 4], "{selector}: ({x}, {y})");
+        }
+    }
+}
+
+#[test]
+fn metadata_ids_preserve_attribute_selector_colors_and_metadata() {
+    for attrs in [r#"data-foo="kept""#, r#"xmlns:meta="https://example.org/metadata" meta:key="kept""#, r#"onclick="kept""#] {
+        let source = svg(&format!(
+            r#"<style>circle[id], ellipse[id] {{ fill:red }}</style><circle {attrs} cx="40" cy="50" r="20"/><ellipse {attrs} cx="100" cy="50" rx="20" ry="10"/>"#
+        ));
+        let doc = import(&source).unwrap();
+        let actual = render_artboard(&doc);
+        let expected = resvg_render(&source, 200, 120);
+        for (x, y) in [(40, 50), (100, 50)] {
+            let at = 4 * (y * actual.width + x) as usize;
+            assert_eq!(&actual.rgba[at..at + 4], &expected.rgba[at..at + 4], "{attrs}: ({x}, {y})");
+        }
+        let has_metadata = |doc: &Document| {
+            art(doc)
+                .into_iter()
+                .filter(|n| {
+                    n.extras().attrs.as_deref().is_some_and(|a| {
+                        a.data.iter().any(|(k, v)| k == "foo" && v == "kept")
+                            || a.foreign.iter().any(|a| a.ns == "https://example.org/metadata" && a.name == "key" && a.value == "kept")
+                            || a.events.iter().any(|(k, v)| k == "onclick" && v == "kept")
+                    })
+                })
+                .count()
+        };
+        assert_eq!(has_metadata(&doc), 2, "{attrs}");
+        let back = import(&export(&doc, &ExportOptions::default())).unwrap();
+        assert_eq!(has_metadata(&back), 2, "round trip: {attrs}");
+    }
+}
+
+#[test]
+fn metadata_id_styles_keep_the_original_cascade_and_structure() {
+    for body in [
+        r#"<style>circle[id] {fill:red} .dot {fill:blue} circle {fill:green}</style><circle class="dot" data-foo="kept" cx="40" cy="50" r="20"/>"#,
+        r#"<style>circle[id] {fill:red} circle {fill:blue}</style><style>circle {fill:green}</style><circle data-foo="kept" cx="40" cy="50" r="20"/>"#,
+        r#"<style>circle[id] {fill:red} circle {fill:blue!important}</style><circle style="fill:green" data-foo="kept" cx="40" cy="50" r="20"/>"#,
+        r#"<style>circle[id] {fill:red} circle {fill:blue!important}</style><circle style="fill:green!important" data-foo="kept" cx="40" cy="50" r="20"/>"#,
+        r#"<style>circle[id] {fill:red} g {fill:blue} circle + ellipse {fill:green}</style><g><circle data-foo="kept" cx="40" cy="50" r="20"/><ellipse cx="100" cy="50" rx="20" ry="10"/></g>"#,
+        r#"<style>circle[id] {fill:red} circle:first-child {fill:blue}</style><g><circle data-foo="kept" cx="40" cy="50" r="20"/><circle cx="100" cy="50" r="20"/></g>"#,
+        r#"<style>circle[id] {fill:red} #existing {fill:blue}</style><circle id="existing" data-foo="kept" cx="40" cy="50" r="20"/>"#,
+    ] {
+        let source = svg(body);
+        let actual = render_artboard(&import(&source).unwrap());
+        let expected = resvg_render(&source, 200, 120);
+        for (x, y) in [(40, 50), (100, 50)] {
+            let at = 4 * (y * actual.width + x) as usize;
+            assert_eq!(&actual.rgba[at..at + 4], &expected.rgba[at..at + 4], "{body}: ({x}, {y})");
+        }
+    }
+}
+
+/// All non-layer nodes in paint order.
+fn art(d: &Document) -> Vec<&Node> {
+    let mut v = Vec::new();
+    d.walk(|n| {
+        if !n.is_layer() {
+            v.push(n)
+        }
+    });
+    v
+}
+
+/// The SVG rendered by resvg on white at 1 px/pt.
+fn resvg_render(svg: &str, w: u32, h: u32) -> Image {
+    let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default()).expect("parse");
+    let mut pm = resvg::tiny_skia::Pixmap::new(w, h).unwrap();
+    pm.fill(resvg::tiny_skia::Color::WHITE);
+    resvg::render(&tree, resvg::tiny_skia::Transform::identity(), &mut pm.as_mut());
+    Image { width: w, height: h, rgba: pm.data().to_vec() }
+}
+
+/// The effects of the only object.
+fn effects(d: &Document) -> Vec<Effect> {
+    // Not the clip group a filter's region may put it in (SVG 1.1 §15.5), nor its clipping path.
+    let a: Vec<&Node> =
+        art(d).into_iter().filter(|n| !matches!(n.kind, NodeKind::Group { clip: true, .. } | NodeKind::Path { clipping: true, .. })).collect();
+    assert_eq!(a.len(), 1, "{a:?}");
+    a[0].appearance.effects.clone()
+}
+
+#[test]
+fn a_checker_pattern_becomes_a_pattern_swatch() {
+    let (d, w) = open(
+        r##"<defs><pattern id="Checker" width="20" height="20" patternUnits="userSpaceOnUse">
+          <rect width="10" height="10" fill="#000"/><rect x="10" y="10" width="10" height="10" fill="#000"/>
+        </pattern></defs>
+        <rect width="200" height="120" fill="url(#Checker)"/>"##,
+    );
+    assert!(w.is_empty(), "{w:?}");
+    assert_eq!(d.patterns.len(), 1);
+    let p = &d.patterns[0];
+    assert_eq!((p.name.as_str(), p.tile), ("Checker", Rect::new(0.0, 0.0, 20.0, 20.0)));
+    assert!(matches!(art(&d)[0].appearance.fill_paint(), Paint::Pattern { pattern, .. } if pattern == "Checker"));
+    assert_similar(
+        &render_artboard(&d),
+        &resvg_render(
+            &svg(
+                r##"<defs><pattern id="Checker" width="20" height="20" patternUnits="userSpaceOnUse"><rect width="10" height="10" fill="#000"/><rect x="10" y="10" width="10" height="10" fill="#000"/></pattern></defs><rect width="200" height="120" fill="url(#Checker)"/>"##,
+            ),
+            200,
+            120,
+        ),
+        24.0,
+        0.01,
+    );
+}
+
+const SYMBOL: &str = r##"<defs><symbol id="Star" data-name="Gold Star"><path d="M0 0H20V20H0Z" fill="#e0a000"/><circle cx="10" cy="10" r="4" fill="#fff"/></symbol></defs>"##;
+
+#[test]
+fn two_uses_give_one_symbol_and_two_instances() {
+    let body = format!(r##"{SYMBOL}<use href="#Star" x="20" y="30"/><use xlink:href="#Star" transform="translate(100 50) rotate(30)"/>"##);
+    let (d, w) = open(&body);
+    assert!(w.is_empty(), "{w:?}");
+    assert_eq!(d.symbols.len(), 1);
+    assert_eq!(d.symbols[0].name, "Gold Star");
+    assert!(matches!(&d.symbols[0].art.kind, NodeKind::Group { children, .. } if children.len() == 2));
+    let instances: Vec<_> = art(&d)
+        .into_iter()
+        .filter_map(|n| match &n.kind {
+            NodeKind::SymbolInstance { symbol, xf } => Some((symbol.clone(), *xf)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(instances.len(), 2, "{:?}", art(&d));
+    assert!(instances.iter().all(|(s, _)| s == "Gold Star"));
+    assert!((instances[0].1 * Point::ORIGIN).distance(Point::new(20.0, 30.0)) < 1e-9);
+    assert!((instances[1].1 * Point::ORIGIN).distance(Point::new(100.0, 50.0)) < 1e-9);
+    assert_similar(&render_artboard(&d), &resvg_render(&svg(&body), 200, 120), 24.0, 0.003);
+}
+
+#[test]
+fn an_instance_is_measured_by_its_symbols_art() {
+    let (d, _) = open(&format!(r##"{SYMBOL}<use href="#Star" x="20" y="30"/>"##));
+    let id = art(&d)[0].id;
+    // The art, (0, 0) to (20, 20), drawn from (20, 30): not the 20 × 20 square around the origin,
+    // which the same transform places from (10, 20) to (30, 40).
+    assert_eq!(d.bounds_of(&[id], false), Some(Rect::new(20.0, 30.0, 40.0, 50.0)));
+    assert_eq!(d.bounds_of(&[id], true), Some(Rect::new(20.0, 30.0, 40.0, 50.0)));
+}
+
+#[test]
+fn uses_the_symbol_cant_stand_for_stay_art() {
+    // Inherited paint: the second use shows the symbol in another colour. Scaled: the canvas keeps
+    // stroke weights as they are.
+    let body = r##"<defs><symbol id="Dot"><circle cx="5" cy="5" r="4" stroke="#000" stroke-width="2"/></symbol></defs>
+        <use href="#Dot" fill="red"/><use href="#Dot" x="40" fill="blue"/><use href="#Dot" x="80" fill="red"/>
+        <use href="#Dot" fill="red" transform="translate(120 0) scale(3)"/>"##;
+    let (d, _) = open(body);
+    assert_eq!(d.symbols.len(), 1);
+    let a = art(&d);
+    let instances = a.iter().filter(|n| matches!(n.kind, NodeKind::SymbolInstance { .. })).count();
+    assert_eq!(instances, 2, "the red ones not scaled: {a:?}");
+    assert_similar(&render_artboard(&d), &resvg_render(&svg(body), 200, 120), 24.0, 0.003);
+}
+
+/// #14053: symbols no `<use>` shows are counted in a warning, in a file with nothing else (an icon
+/// sprite) and in one that also draws.
+#[test]
+fn unused_symbols_are_reported() {
+    let sprite = r#"<symbol id="a" viewBox="0 0 20 20"><circle cx="10" cy="10" r="8"/></symbol><symbol id="b"><g><path d="M2 2H9V9Z"/></g></symbol>"#;
+    let one = format!(r##"<use href="#a"/>{sprite}"##);
+    // Only `c` shows `b`, and nothing shows `c`.
+    let nested = format!(r##"<defs>{sprite}<symbol id="c"><use href="#b"/></symbol></defs><use xlink:href="#a"/>"##);
+    // A sprite put in a page is often not displayed.
+    let hidden = format!(r#"<g display="none">{sprite}</g>"#);
+    // The second symbol of an id can't be used.
+    let twice = format!(r##"<use href="#a"/><symbol id="a"><rect width="5" height="5"/></symbol>{}"##, sprite.replace("\"b\"", "\"a\""));
+    // usvg doesn't read the wrapper, so nothing in it uses `a`.
+    let wrapped = format!(r##"<x:wrapper xmlns:x="urn:x"><use href="#a"/></x:wrapper>{sprite}"##);
+    // A symbol whose art is what its `<use>` shows, and one that also uses itself.
+    let shown = r##"<defs><g id="g"><rect width="5" height="5"/></g></defs><symbol id="s"><use href="#g"/></symbol>"##;
+    let looped = r##"<symbol id="a"><use href="#a"/><rect width="5" height="5"/></symbol>"##;
+    for (body, left_out) in [(sprite, 2), (one.as_str(), 1), (&nested, 2), (&hidden, 2), (&twice, 2), (&wrapped, 2), (shown, 1), (looped, 1)] {
+        let (_, w) = open(body);
+        assert!(matches!(w.as_slice(), [w] if w.contains("unused symbol") && w.starts_with(&left_out.to_string())), "{body}: {w:?}");
+    }
+}
+
+#[test]
+fn used_and_empty_symbols_are_not_reported() {
+    let dot = r#"<symbol id="dot"><circle cx="5" cy="5" r="4"/></symbol>"#;
+    for body in [
+        format!(r##"{dot}<symbol id="pair"><use href="#dot"/><use href="#dot" x="20"/></symbol><use href="#pair"/>"##),
+        format!(r##"{dot}<g display="none"><use href="#dot"/></g>"##),
+        format!(r##"{dot}<defs><g id="g"><use href="#dot"/></g></defs><use href="#g"/>"##),
+        format!(
+            r##"{dot}<pattern id="p" width="10" height="10" patternUnits="userSpaceOnUse"><use href="#dot"/></pattern><rect width="50" height="50" fill="url(#p)"/>"##
+        ),
+        // The link without a prefix wins, wherever it stands.
+        format!(r##"{dot}<use xlink:href="#missing" href="#dot"/>"##),
+        r##"<symbol id="missing"><use href="#gone"/></symbol><symbol id="empty"><use href="#none"/></symbol><g id="none"/>"##.into(),
+        r##"<symbol id="a"><use href="#a"/></symbol>"##.into(),
+        r#"<symbol id="s"><x:wrapper xmlns:x="urn:x"><rect width="5" height="5"/></x:wrapper></symbol>"#.into(),
+        r#"<symbol id="none"/><symbol id="defs"><title>Colors</title><defs><clipPath id="c"><rect width="5" height="5"/></clipPath></defs></symbol>"#
+            .into(),
+    ] {
+        let (_, w) = open(&body);
+        assert!(w.is_empty(), "{body}: {w:?}");
+    }
+}
+
+#[test]
+fn symbols_round_trip_through_export() {
+    let (d, _) = open(&format!(r##"{SYMBOL}<use href="#Star" x="20" y="30"/><use href="#Star" x="120" y="60"/>"##));
+    let back = import(&export(&d, &ExportOptions::default())).unwrap();
+    assert_eq!(back.symbols.len(), 1);
+    assert_eq!(back.symbols[0].name, "Gold Star");
+    assert_eq!(art(&back).iter().filter(|n| matches!(n.kind, NodeKind::SymbolInstance { .. })).count(), 2);
+    assert_similar(&render_artboard(&d), &render_artboard(&back), 8.0, 0.001);
+}
+
+/// `name="…"` of the first element `tag` in `svg`, as a number.
+fn number_attr(svg: &str, tag: &str, name: &str) -> f64 {
+    let at = svg.find(&format!("<{tag} ")).unwrap_or_else(|| panic!("no <{tag}> in {svg}"));
+    let rest = &svg[at..];
+    let from = rest.find(&format!(" {name}=\"")).unwrap() + name.len() + 3;
+    rest[from..from + rest[from..].find('"').unwrap()].parse().unwrap()
+}
+
+#[test]
+fn an_instances_shadow_filter_and_the_art_export_cover_its_symbols_art() {
+    let (mut d, _) = open(&format!(r##"{SYMBOL}<use href="#Star" x="20" y="30"/>"##));
+    let id = art(&d)[0].id;
+    let shadow = Effect { id: "stylize.dropShadow".into(), params: json!({"x": 0, "y": 0, "blur": 0}), visible: true };
+    d.node_mut(id).unwrap().appearance.effects.push(shadow);
+    // The filter region holds the art, (20, 30) to (40, 50).
+    let svg = export(&d, &ExportOptions::default());
+    let (x, y) = (number_attr(&svg, "filter", "x"), number_attr(&svg, "filter", "y"));
+    let (w, h) = (number_attr(&svg, "filter", "width"), number_attr(&svg, "filter", "height"));
+    assert!(x <= 20.0 && y <= 30.0 && x + w >= 40.0 && y + h >= 50.0, "({x}, {y}) {w} × {h}");
+    // Exported without an artboard, the file is the art's size and the instance draws the art from
+    // the file's top left corner.
+    d.node_mut(id).unwrap().appearance.effects.clear();
+    let svg = export(&d, &ExportOptions { artboard: None, ..ExportOptions::default() });
+    assert_eq!((number_attr(&svg, "svg", "width"), number_attr(&svg, "svg", "height")), (20.0, 20.0), "{svg}");
+    let back = import(&svg).unwrap();
+    let NodeKind::SymbolInstance { xf, .. } = &art(&back)[0].kind else { panic!("an instance: {svg}") };
+    assert!((*xf * Point::ORIGIN).distance(Point::ORIGIN) < 1e-9, "{svg}");
+}
+
+#[test]
+fn a_figma_blurred_shape_filter_becomes_gaussian_blur() {
+    let (d, w) = open(
+        r##"<defs><filter id="b"><feFlood flood-opacity="0" result="BackgroundImageFix"/><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"/><feGaussianBlur result="effect1_foregroundBlur" stdDeviation="3"/></filter></defs><rect x="50" y="30" width="60" height="40" fill="#08f" filter="url(#b)"/>"##,
+    );
+    assert!(w.is_empty(), "{w:?}");
+    let fx = effects(&d);
+    assert_eq!(fx.len(), 1);
+    assert_eq!((fx[0].id.as_str(), &fx[0].params), ("blur.gaussian", &json!({"radius": 6.0, "linear": true})));
+}
+
+#[test]
+fn figma_blurred_shapes_inside_mask_import_with_effects_and_no_warnings() {
+    let body = r##"<mask id="m"><circle cx="50" cy="50" r="40" fill="#fff"/></mask>
+        <g mask="url(#m)">
+            <g filter="url(#b1)"><circle cx="30" cy="30" r="20" fill="#ff0"/></g>
+            <g filter="url(#b2)"><circle cx="70" cy="70" r="20" fill="#00f"/></g>
+        </g>
+        <defs>
+            <filter id="b1"><feFlood flood-opacity="0" result="BackgroundImageFix"/><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"/><feGaussianBlur result="effect1_foregroundBlur" stdDeviation="2"/></filter>
+            <filter id="b2"><feFlood flood-opacity="0" result="BackgroundImageFix"/><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"/><feGaussianBlur result="effect1_foregroundBlur" stdDeviation="4"/></filter>
+        </defs>"##;
+    let (d, w) = open(body);
+    assert!(w.is_empty(), "{w:?}");
+    let mut blurs = vec![];
+    d.walk(|n| {
+        for e in &n.appearance.effects {
+            if e.id == "blur.gaussian" {
+                blurs.push(e.params["radius"].as_f64().unwrap());
+            }
+        }
+    });
+    assert_eq!(blurs, vec![4.0, 8.0]);
+}
+
+#[test]
+fn a_gaussian_blur_becomes_the_effect_with_its_radius() {
+    let (d, w) = open(
+        r##"<defs><filter id="b"><feGaussianBlur stdDeviation="3"/></filter></defs><rect x="50" y="30" width="60" height="40" fill="#08f" filter="url(#b)"/>"##,
+    );
+    assert!(w.is_empty(), "{w:?}");
+    let fx = effects(&d);
+    assert_eq!(fx.len(), 1);
+    assert_eq!((fx[0].id.as_str(), &fx[0].params), ("blur.gaussian", &json!({"radius": 6.0, "linear": true})));
+    // In a scaled group, the radius scales too.
+    let (d, _) = open(
+        r##"<defs><filter id="b"><feGaussianBlur stdDeviation="3"/></filter></defs><g transform="scale(2)"><rect width="30" height="20" filter="url(#b)"/></g>"##,
+    );
+    assert_eq!(effects(&d)[0].params["radius"], json!(12.0));
+}
+
+/// A blur that differs by direction in the document (standard deviations that differ, or an even
+/// one in a user space scaled unevenly or skewed) is kept as an SVG filter, which draws it as it
+/// is, not as an even Gaussian Blur. In a turned, flipped or evenly scaled user space an even blur
+/// stays the effect.
+#[test]
+fn a_blur_that_differs_by_direction_is_kept_as_its_filter() {
+    let ids = |body: &str| {
+        let (d, w) = open(body);
+        assert!(w.is_empty(), "{w:?}");
+        effects(&d).iter().map(|e| e.id.clone()).collect::<Vec<_>>()
+    };
+    let blur = |sd: &str, transform: &str| {
+        format!(
+            r##"<defs><filter id="b"><feGaussianBlur stdDeviation="{sd}"/></filter></defs><rect x="50" y="30" width="60" height="40" fill="#08f" transform="{transform}" filter="url(#b)"/>"##
+        )
+    };
+    assert_eq!(ids(&blur("4 1", "translate(0)")), ["svg.filter"]);
+    assert_eq!(ids(&blur("3", "scale(1 4)")), ["svg.filter"]);
+    assert_eq!(ids(&blur("3", "skewX(30)")), ["svg.filter"]);
+    assert_eq!(ids(&blur("3", "rotate(30) scale(2)")), ["blur.gaussian"]);
+    assert_eq!(ids(&blur("3", "scale(-2 2)")), ["blur.gaussian"]);
+    let shadow = |sd: &str| {
+        format!(
+            r##"<defs><filter id="s"><feDropShadow dx="2" dy="2" stdDeviation="{sd}"/></filter></defs><rect width="60" height="40" filter="url(#s)"/>"##
+        )
+    };
+    assert_eq!(ids(&shadow("3 1")), ["svg.filter"]);
+    assert_eq!(ids(&shadow("3")), ["stylize.dropShadow"]);
+}
+
+/// An SVG filter's blur in a user space scaled unevenly is written live and opens again as the
+/// same effect, which blurs more along the stretched axis, not as an even Gaussian Blur.
+#[test]
+fn an_exported_blur_in_a_stretched_user_space_opens_as_the_same_effect() {
+    let xml = r#"<filter id="b" x="-1" y="-1" width="3" height="3"><feGaussianBlur stdDeviation="3"/></filter>"#;
+    let mut d = Document::new(200.0, 120.0);
+    let mut n = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(60.0, 40.0, 140.0, 80.0)),
+        Appearance::basic(Paint::solid(Color::rgb(0.9, 0.1, 0.1)), Paint::None, 0.0),
+    );
+    let params = json!({ "xml": xml, "scale": 2.0, "origin": [0.0, 0.0], "axes": [0.5, 0.0, 0.0, 2.0] });
+    n.appearance.effects = vec![Effect { id: "svg.filter".into(), params, visible: true }];
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, n).unwrap();
+    let out = export(&d, &ExportOptions::default());
+    assert!(out.contains("<g filter=\"url(#") && !out.contains("<image"), "{out}");
+    let (back, w) = import_with_report(&out).unwrap();
+    assert!(w.is_empty(), "{w:?}");
+    let fx = effects(&back);
+    assert_eq!(fx.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["svg.filter"], "{out}");
+    let num = |v: &serde_json::Value| v.as_f64().unwrap();
+    let axes: Vec<f64> = fx[0].params["axes"].as_array().unwrap().iter().map(num).collect();
+    assert_eq!(axes.len(), 4, "{axes:?}");
+    assert!(axes.iter().zip([0.5, 0.0, 0.0, 2.0]).all(|(a, b)| (a - b).abs() < 1e-6), "{axes:?}");
+    assert_similar(&render_artboard(&d), &render_artboard(&back), 40.0, 0.02);
+}
+
+/// `color-interpolation-filters` (SVG 1.1 §15.7.6, initially linearRGB:
+/// https://www.w3.org/TR/SVG11/painting.html#ColorInterpolationFiltersProperty) picks whether the
+/// blur mixes colours in linear light; sRGB, on the primitive or the filter, keeps them as they
+/// are (#5877).
+#[test]
+fn a_gaussian_blur_keeps_its_colour_space() {
+    let blur = |filter: &str, primitive: &str| {
+        let (d, w) = open(&format!(
+            r##"<defs><filter id="b"{filter}><feGaussianBlur stdDeviation="10"{primitive}/></filter></defs><rect width="100" height="200" filter="url(#b)"/>"##
+        ));
+        assert!(w.is_empty(), "{w:?}");
+        effects(&d)[0].params.clone()
+    };
+    let linear = json!({"radius": 20.0, "linear": true});
+    let srgb = json!({"radius": 20.0});
+    assert_eq!(blur("", r#" color-interpolation-filters="linearRGB""#), linear);
+    assert_eq!(blur("", ""), linear, "linearRGB is the initial value");
+    assert_eq!(blur("", r#" color-interpolation-filters="sRGB""#), srgb);
+    assert_eq!(blur(r#" color-interpolation-filters="sRGB""#, ""), srgb, "inherited from the filter");
+    // Export writes the space back on the blur, so it survives a round trip.
+    let (d, _) =
+        open(r##"<defs><filter id="b"><feGaussianBlur stdDeviation="10"/></filter></defs><rect width="100" height="200" filter="url(#b)"/>"##);
+    let svg = export(&d, &ExportOptions::default());
+    assert!(svg.contains(r#"color-interpolation-filters="linearRGB"/>"#), "{svg}");
+    assert_eq!(effects(&import(&svg).unwrap())[0].params, linear);
+    // Drawn, black beside white meets as resvg (which blurs in either space) draws it.
+    for space in ["linearRGB", "sRGB"] {
+        let source = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200"><defs><filter id="f" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="10" color-interpolation-filters="{space}"/></filter></defs><g filter="url(#f)"><rect width="100" height="200"/><rect x="100" width="100" height="200" fill="white"/></g></svg>"##
+        );
+        let (ours, theirs) = (render_artboard(&import(&source).unwrap()), resvg_render(&source, 200, 200));
+        for x in [95, 99, 100, 105] {
+            let at = 4 * (100 * 200 + x) as usize;
+            assert!(ours.rgba[at].abs_diff(theirs.rgba[at]) <= 6, "{space} at {x}: {} vs {}", ours.rgba[at], theirs.rgba[at]);
+        }
+    }
+}
+
+/// The colour of pixel (`x`, `y`) of `svg` imported and drawn on white.
+fn drawn_at(svg: &str, x: u32, y: u32) -> [u8; 4] {
+    let img = render_artboard(&import(svg).unwrap());
+    let at = 4 * (y * img.width + x) as usize;
+    [img.rgba[at], img.rgba[at + 1], img.rgba[at + 2], img.rgba[at + 3]]
+}
+
+/// SVG 1.1 §15.5 (https://www.w3.org/TR/SVG11/filters.html#FilterEffectsRegion): a filter's
+/// result is cut at its region, so a blurred square shows only inside it (#5876). A region that
+/// holds the whole blur adds no clip.
+#[test]
+fn a_blur_is_cut_at_its_filter_region() {
+    let doc = |width: u32| {
+        format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200"><defs><filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="{width}" height="200"><feGaussianBlur stdDeviation="5"/></filter></defs><rect width="200" height="200" fill="red" filter="url(#f)"/></svg>"##
+        )
+    };
+    let red = |p: [u8; 4]| p[0] > 240 && p[1] < 30 && p[2] < 30;
+    assert!(red(drawn_at(&doc(50), 25, 100)));
+    assert_eq!(drawn_at(&doc(50), 100, 100), [255, 255, 255, 255], "outside the region");
+    assert!(red(drawn_at(&doc(200), 100, 100)));
+    // With room for the blur all round, the object is as before: no clip group.
+    let roomy = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200"><defs><filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="200" height="200"><feGaussianBlur stdDeviation="2"/></filter></defs><rect x="50" y="50" width="100" height="100" fill="red" filter="url(#f)"/></svg>"##;
+    let d = import(roomy).unwrap();
+    assert_eq!(art(&d).len(), 1);
+    // Our own export sizes the region to the blur: it comes back unclipped.
+    let back = import(&export(&d, &ExportOptions::default())).unwrap();
+    assert_eq!(art(&back).len(), 1);
+}
+
+/// SVG 1.1 §14.4 (https://www.w3.org/TR/SVG11/masking.html#MaskElement): a mask's art counts
+/// only inside the mask's region, in user space or the object's bounding box (#5875).
+#[test]
+fn a_mask_counts_only_inside_its_region() {
+    let doc = |region: &str| {
+        format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200"><defs><mask id="m" {region}><rect width="200" height="200" fill="white"/></mask></defs><rect width="200" height="200" fill="red" mask="url(#m)"/></svg>"##
+        )
+    };
+    let red = [255, 0, 0, 255];
+    for region in
+        [r#"maskUnits="userSpaceOnUse" x="0" y="0" width="50" height="200""#, r#"maskUnits="objectBoundingBox" x="0" y="0" width="0.25" height="1""#]
+    {
+        assert_eq!(drawn_at(&doc(region), 25, 100), red, "{region}");
+        assert_eq!(drawn_at(&doc(region), 100, 100), [255, 255, 255, 255], "{region}");
+    }
+    let wide = doc(r#"maskUnits="userSpaceOnUse" x="0" y="0" width="200" height="200""#);
+    assert_eq!(drawn_at(&wide, 100, 100), red);
+    // The default region (-10% to 120% of the object) holds the art: the mask art is as before.
+    let d = import(&doc("")).unwrap();
+    let mask = art(&d)[0].extras().mask.clone().unwrap();
+    assert!(matches!(mask.art.kind, NodeKind::Path { .. }), "{:?}", mask.art.kind);
+}
+
+/// Art drawn through 20 masks of `mask` in a group filtered by a color matrix of `values`, as cairo
+/// writes a group's opacity.
+fn cairo_masks(values: &str, mask: &str) -> String {
+    let body: String = (0..20)
+        .map(|i| {
+            let (x, y) = (i % 5 * 40, i / 5 * 30);
+            format!(
+                r##"<mask id="m{i}" maskUnits="userSpaceOnUse" x="0" y="0" width="200" height="120"><g filter="url(#f)">{mask}</g></mask><g mask="url(#m{i})"><rect x="{x}" y="{y}" width="36" height="26" fill="#06c"/></g>"##
+            )
+        })
+        .collect();
+    format!(
+        r#"<filter id="f" x="0%" y="0%" width="100%" height="100%"><feColorMatrix in="SourceGraphic" type="matrix" values="{values}"/></filter>{body}"#
+    )
+}
+
+/// The SVG filters that drawing the opacity masks of `d` runs.
+fn filters_in_masks(d: &Document) -> usize {
+    let mut n = 0;
+    for m in art(d).iter().filter_map(|n| n.extras().mask.as_ref()) {
+        m.art.walk(&mut |a| n += a.appearance.effects.len());
+    }
+    n
+}
+
+/// The matrix cairo's masks have: white, with the alpha of the art.
+const WHITE: &str = "0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 0 0 0 1 0";
+
+/// #14052: a mask whose filter only makes its art white has white art and no filter to run each
+/// time it is drawn, and draws the same.
+#[test]
+fn masks_that_only_make_their_art_white_run_no_filter() {
+    const DEFS: &str = r##"<linearGradient id="g"><stop stop-color="#000"/><stop offset="1" stop-color="#f00" stop-opacity="0"/></linearGradient><clipPath id="c"><path d="M10 10H190V100H60Z"/></clipPath>"##;
+    for mask in [
+        r#"<rect width="200" height="120" fill-opacity="0.2"/>"#,
+        // Art that overlaps, with a gradient, a stroke cut at the filter's region and a clip.
+        r##"<rect x="5" y="5" width="150" height="80" fill="red" fill-opacity="0.5" stroke="#00f" stroke-width="10"/><g opacity="0.6"><circle cx="100" cy="60" r="50" fill="#0a0"/></g>"##,
+        r##"<path d="M0 0H200V120H0Z" fill="url(#g)" clip-path="url(#c)"/>"##,
+    ] {
+        let body = format!("{DEFS}{}", cairo_masks(WHITE, mask));
+        let (d, w) = open(&body);
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(art(&d).iter().filter(|n| n.extras().mask.is_some()).count(), 20, "{mask}");
+        assert_eq!(filters_in_masks(&d), 0, "{mask}");
+        assert_similar(&render_artboard(&d), &resvg_render(&svg(&body), 200, 120), 6.0, 0.003);
+    }
+}
+
+/// The subpaths of a compound path share one appearance, with a gradient's stops in it, once they
+/// are made white for a mask: one with cairo's filter, and an alpha mask.
+#[test]
+fn white_subpaths_in_a_mask_share_their_appearance() {
+    let defs = r##"<linearGradient id="g"><stop stop-color="#f00"/><stop offset="1" stop-color="#00f" stop-opacity="0"/></linearGradient>"##;
+    let path = r##"<path d="M0 0H30V30H0ZM50 0H80V30H50ZM100 0H130V30H100Z" fill="url(#g)"/>"##;
+    let alpha = format!(r##"<mask id="m" mask-type="alpha">{path}</mask><rect width="200" height="120" mask="url(#m)"/>"##);
+    for masks in [cairo_masks(WHITE, path), alpha] {
+        let (d, _) = open(&format!("{defs}{masks}"));
+        let all = art(&d);
+        let mask = all.iter().find_map(|n| n.extras().mask.as_ref()).expect("a mask");
+        let mut compounds = 0;
+        mask.art.walk(&mut |n| {
+            if let NodeKind::Compound { children, .. } = &n.kind {
+                compounds += 1;
+                let sharing = children.iter().filter(|c| Shared::ptr_eq(&c.appearance, &n.appearance)).count();
+                assert_eq!((children.len(), sharing), (3, 3), "{masks}");
+                let Paint::Gradient(g) = n.appearance.items[0].paint() else { panic!("{:?}", n.appearance) };
+                assert_eq!(g.gradient.stops.iter().map(|s| s.color).collect::<Vec<_>>(), [Color::WHITE; 2], "{g:?}");
+            }
+        });
+        assert_eq!(compounds, 1, "{masks}");
+    }
+}
+
+/// White paints would not draw what the filter does here, so it stays: a matrix that reads the
+/// art's colors, one with a region of its own, and art whose colors aren't in its paints.
+#[test]
+fn other_filters_in_masks_stay() {
+    let rect = r##"<rect width="200" height="120" fill="#888" fill-opacity="0.5"/>"##;
+    let own_region = cairo_masks(WHITE, rect).replace("<feColorMatrix", r#"<feColorMatrix x="0" y="0" width="100" height="120" "#);
+    let difference = r##"<rect width="200" height="120" fill="#888"/><rect width="90" height="120" fill="#888" style="mix-blend-mode:difference"/>"##;
+    let pattern = r##"<pattern id="p" width="20" height="20" patternUnits="userSpaceOnUse"><rect width="12" height="20" fill="#333"/></pattern><rect width="200" height="120" fill="url(#p)"/>"##;
+    let pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNoAAIABQUCAaxTIjoAAAAASUVORK5CYII=";
+    let image = format!(r#"<image width="200" height="120" href="data:image/png;base64,{pixel}"/>"#);
+    for body in [
+        cairo_masks("0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 0.2126 0.7152 0.0722 0 0", rect),
+        cairo_masks("0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 0 0 0 0.5 0", rect),
+        own_region,
+        cairo_masks(WHITE, difference),
+        cairo_masks(WHITE, pattern),
+        cairo_masks(WHITE, &image),
+    ] {
+        let (d, _) = open(&body);
+        assert_eq!(filters_in_masks(&d), 20, "{body}");
+    }
+    // Outside a mask the art's colors are the user's to edit under the filter.
+    let (d, _) = open(&format!(r##"<filter id="f"><feColorMatrix values="{WHITE}"/></filter><g filter="url(#f)">{rect}</g>"##));
+    assert_eq!(effects(&d).len(), 1);
+}
+
+/// A symbol and a pattern whose own art has the filter keep it, whether a mask or the page shows
+/// them first: their definition is one for both, and the page's colors are the user's to edit.
+#[test]
+fn art_shared_with_a_mask_keeps_its_filter_and_colors() {
+    let filter = format!(r#"<filter id="f"><feColorMatrix values="{WHITE}"/></filter>"#);
+    let red = r##"<g filter="url(#f)"><rect width="20" height="20" fill="#f00"/></g>"##;
+    let symbol = format!(r#"{filter}<symbol id="s" overflow="visible">{red}</symbol>"#);
+    let pattern = format!(r#"{filter}<pattern id="p" width="20" height="20" patternUnits="userSpaceOnUse">{red}</pattern>"#);
+    for (defs, shown) in [(symbol, r##"<use href="#s"/>"##), (pattern, r##"<rect width="60" height="60" fill="url(#p)"/>"##)] {
+        let masked = format!(r##"<mask id="m">{shown}</mask><rect width="60" height="60" fill="#06c" mask="url(#m)"/>"##);
+        let page = format!(r#"<g transform="translate(100 0)">{shown}</g>"#);
+        for body in [format!("{defs}{masked}{page}"), format!("{defs}{page}{masked}")] {
+            let (d, _) = open(&body);
+            let shared: Vec<&Node> = d.symbols.iter().map(|s| &*s.art).chain(d.patterns.iter().flat_map(|p| p.art.iter().map(|a| &**a))).collect();
+            assert_eq!(shared.len(), 1, "{body}");
+            let (mut filters, mut reds) = (0, 0);
+            shared[0].walk(&mut |n| {
+                filters += n.appearance.effects.len();
+                reds += usize::from(n.appearance.items.iter().any(|i| *i.paint() == Paint::solid(Color::rgb8(255, 0, 0))));
+            });
+            assert_eq!((filters, reds), (1, 1), "{body}");
+            let instances = |n: &Node| matches!(n.kind, NodeKind::SymbolInstance { .. });
+            assert_eq!(art(&d).iter().filter(|n| instances(n)).count(), d.symbols.len(), "the page's: {body}");
+        }
+    }
+}
+
+/// The one drop shadow of the only object: (dx, dy, blur, colour, opacity %).
+fn shadow(d: &Document) -> (f64, f64, f64, Color, f32) {
+    let fx = vectorcraft_effects::raster_effects(&effects(d));
+    match fx.as_slice() {
+        [RasterFx::DropShadow { dx, dy, blur, color, opacity, mode, darkness }] => {
+            assert_eq!(*mode, BlendMode::Normal, "filters composite normally");
+            assert_eq!(*darkness, None);
+            (*dx, *dy, *blur, *color, (opacity * 100.0).round())
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn drop_shadow_chains_become_drop_shadows() {
+    let rect = r##"<rect x="50" y="30" width="60" height="40" fill="#08f" filter="url(#s)"/>"##;
+    let chains = [
+        // feDropShadow.
+        r##"<feDropShadow dx="4" dy="5" stdDeviation="2" flood-color="#ff0000" flood-opacity="0.5"/>"##,
+        // Offset, blur, flood, composite, merge.
+        r##"<feOffset in="SourceAlpha" dx="4" dy="5"/><feGaussianBlur stdDeviation="2" result="b"/><feFlood flood-color="#ff0000" flood-opacity="0.5"/><feComposite in2="b" operator="in"/><feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge>"##,
+        // Flood in the source, blur, offset, the source over it.
+        r##"<feFlood flood-color="#ff0000" flood-opacity="0.5" result="f"/><feComposite in="f" in2="SourceGraphic" operator="in"/><feGaussianBlur stdDeviation="2"/><feOffset dx="4" dy="5" result="o"/><feComposite in="SourceGraphic" in2="o" operator="over"/>"##,
+        // A colour matrix paints the blurred, moved silhouette.
+        r##"<feGaussianBlur in="SourceAlpha" stdDeviation="2"/><feOffset dx="4" dy="5"/><feColorMatrix values="0 0 0 0 1  0 0 0 0 0  0 0 0 0 0  0 0 0 0.5 0" result="c"/><feMerge><feMergeNode in="c"/><feMergeNode in="SourceGraphic"/></feMerge>"##,
+    ];
+    for chain in chains {
+        let (d, w) = open(&format!(r#"<defs><filter id="s">{chain}</filter></defs>{rect}"#));
+        assert!(w.is_empty(), "{chain}: {w:?}");
+        let (dx, dy, blur, color, opacity) = shadow(&d);
+        assert_eq!((dx, dy, blur, opacity), (4.0, 5.0, 4.0, 50.0), "{chain}");
+        assert_eq!(color.to_hex(), "#ff0000", "{chain}");
+    }
+}
+
+/// A proportional RGB filter is not additive Darkness. A fully black shadow remains
+/// recognizable, while other proportional transforms are kept as SVG filters rather than
+/// misrepresented.
+#[test]
+fn proportional_filters_are_not_misread_as_additive_darkness() {
+    let chain = |space: &str, transfer: &str, slope: f64| {
+        format!(
+            r##"<defs><filter id="s"{space}><feGaussianBlur in="SourceGraphic" stdDeviation="3" color-interpolation-filters="linearRGB" result="unused"/><feGaussianBlur in="SourceGraphic" stdDeviation="2"/><feOffset dx="4" dy="5"/><feComponentTransfer result="p"{transfer}><feFuncR type="linear" slope="{slope}"/><feFuncG type="linear" slope="{slope}"/><feFuncB type="linear" slope="{slope}"/><feFuncA type="linear" slope="0.6"/></feComponentTransfer><feMerge><feMergeNode in="p"/><feMergeNode in="SourceGraphic"/></feMerge></filter></defs><rect x="50" y="30" width="60" height="40" fill="#f00" filter="url(#s)"/>"##
+        )
+    };
+    let srgb = r#" color-interpolation-filters="sRGB""#;
+    // The scale 0 makes black whatever values it works on.
+    for (space, slope, darkness) in [(srgb, 0.0, 100.0), ("", 0.0, 100.0)] {
+        let (d, w) = open(&chain(space, "", slope));
+        assert!(w.is_empty(), "{w:?}");
+        let fx = effects(&d);
+        let p = &fx[0].params;
+        assert_eq!(
+            (fx[0].id.as_str(), &p["shade"], &p["darkness"], &p["opacity"]),
+            ("stylize.dropShadow", &json!("darkness"), &json!(darkness), &json!(60.0))
+        );
+        assert_eq!((&p["x"], &p["y"], &p["blur"]), (&json!(4.0), &json!(5.0), &json!(4.0)));
+    }
+    // Scaled on linear values, or blurred on them before an sRGB scale.
+    for (space, transfer) in [(srgb, ""), ("", ""), ("", srgb)] {
+        let (d, w) = open(&chain(space, transfer, 0.5));
+        assert!(w.is_empty(), "{transfer}: {w:?}");
+        let ids: Vec<String> = effects(&d).iter().map(|e| e.id.clone()).collect();
+        assert_eq!(ids, ["svg.filter"], "{transfer}: kept as it is written, not as a shadow");
+    }
+}
+
+/// Filters used by several objects keep their own XML on each, also when two filters have the same
+/// primitives with other values.
+#[test]
+fn reused_filters_keep_their_own_xml() {
+    let body = r##"<defs><filter id="a"><feTurbulence baseFrequency="0.05"/></filter><filter id="b"><feTurbulence baseFrequency="0.2"/></filter></defs>
+        <rect width="20" height="20" filter="url(#a)"/><rect x="30" width="20" height="20" filter="url(#b)"/>
+        <rect y="30" width="20" height="20" filter="url(#a)"/><rect x="30" y="30" width="20" height="20" filter="url(#b)"/>"##;
+    let (d, w) = open(body);
+    assert!(w.is_empty(), "{w:?}");
+    let names: Vec<String> =
+        art(&d).into_iter().flat_map(|n| &n.appearance.effects).map(|e| e.params["name"].as_str().unwrap().to_string()).collect();
+    assert_eq!(names, ["a", "b", "a", "b"]);
+    // Two filters that differ only in their ids draw alike: a further use of either takes the first.
+    let same = r##"<defs><filter id="a"><feTurbulence baseFrequency="0.05"/></filter><filter id="b"><feTurbulence baseFrequency="0.05"/></filter></defs>
+        <rect width="20" height="20" filter="url(#a)"/><rect x="30" width="20" height="20" filter="url(#b)"/>
+        <rect y="30" width="20" height="20" filter="url(#a)"/><rect x="30" y="30" width="20" height="20" filter="url(#b)"/>"##;
+    let (d, w) = open(same);
+    assert!(w.is_empty(), "{w:?}");
+    let xml: Vec<String> = art(&d).into_iter().flat_map(|n| &n.appearance.effects).map(|e| e.params["xml"].as_str().unwrap().to_string()).collect();
+    assert_eq!(xml.len(), 4);
+    assert!(xml.iter().all(|x| x.contains("baseFrequency=\"0.05\"")), "{xml:?}");
+    // A `filter` element of another namespace with the same id isn't the source.
+    let foreign = r##"<defs><filter id="t"><feTurbulence baseFrequency="0.05"/></filter><o:filter xmlns:o="urn:other" id="t"><o:x/></o:filter></defs>
+        <rect width="20" height="20" filter="url(#t)"/>"##;
+    let (d, w) = open(foreign);
+    assert!(w.is_empty(), "{w:?}");
+    let fx = effects(&d);
+    assert!(fx[0].params["xml"].as_str().unwrap().contains("feTurbulence"), "{fx:?}");
+}
+
+/// An SVG image's filters are its own: one with the same id as a filter of the outer document is
+/// not imported with the outer document's XML. The image's own source isn't read, so its filter is
+/// left out with a warning.
+#[test]
+fn an_svg_images_filter_does_not_take_the_outer_filter_of_its_id() {
+    let inner = r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><filter id="f"><feTurbulence baseFrequency="0.2"/></filter><rect width="10" height="10" filter="url(#f)"/></svg>"##;
+    let data = format!("data:image/svg+xml;base64,{}", vectorcraft_svg::base64_encode(inner.as_bytes()));
+    let (d, w) = open(&format!(
+        r#"<defs><filter id="f"><feTurbulence baseFrequency="0.05"/></filter></defs><rect width="20" height="20" filter="url(#f)"/><image href="{data}" x="100" width="40" height="20"/>"#
+    ));
+    let xml: Vec<String> = art(&d)
+        .into_iter()
+        .flat_map(|n| &n.appearance.effects)
+        .filter(|e| e.id == "svg.filter")
+        .map(|e| e.params["xml"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert_eq!(xml.len(), 1, "only the outer rect: {xml:?}");
+    assert!(xml[0].contains("baseFrequency=\"0.05\""), "{xml:?}");
+    assert!(w.iter().any(|w| w.contains("filter")), "{w:?}");
+}
+
+/// A filter the document's style sheet colors would draw differently on its own: it is reported
+/// and left out.
+#[test]
+fn filters_styled_by_the_document_are_reported() {
+    let (d, w) = open(
+        r##"<style>.red{flood-color:#f00}</style><defs><filter id="t"><feFlood class="red"/><feComposite in2="SourceGraphic" operator="in"/></filter></defs><rect width="60" height="40" filter="url(#t)"/>"##,
+    );
+    assert!(w.iter().any(|w| w.contains("filter")), "{w:?}");
+    assert!(effects(&d).is_empty());
+}
+
+/// Among many filters, art that uses one twice keeps it both times (the second use is a copy
+/// under another id).
+#[test]
+fn a_filter_used_twice_among_many_is_kept_twice() {
+    let used = r##"<filter id="g"><feOffset dx="1"/><feFlood flood-color="#f00"/><feComposite in2="SourceGraphic" operator="in"/></filter>"##;
+    let defs: String = (0..300)
+        .map(|i| format!(r##"<filter id="f{i}"><feFlood flood-color="#00f"/><feComposite in2="SourceGraphic" operator="in"/></filter>"##))
+        .collect();
+    let (d, w) = open(&format!(
+        r#"<defs>{defs}{used}</defs><rect width="60" height="40" filter="url(#g)"/><rect x="100" width="60" height="40" filter="url(#g)"/>"#
+    ));
+    assert!(w.is_empty(), "{w:?}");
+    let named = |n: &&Node| n.appearance.effects.iter().filter(|e| e.id == "svg.filter").map(|e| e.params["name"].clone()).collect::<Vec<_>>();
+    let filters: Vec<Vec<serde_json::Value>> = art(&d).iter().map(named).collect();
+    assert_eq!(filters, vec![vec![json!("g")], vec![json!("g")]], "{:?}", art(&d));
+}
+
+/// Other filters come in as SVG filters, on a turned or skewed object too, with the object's user
+/// space in `scale`, `origin` and `axes`; one past what the effect measures is reported and left out.
+#[test]
+fn other_filters_are_kept_or_reported() {
+    let (d, w) =
+        open(r##"<defs><filter id="t"><feTurbulence baseFrequency="0.05"/></filter></defs><rect width="60" height="40" filter="url(#t)"/>"##);
+    assert!(w.is_empty(), "{w:?}");
+    let fx = effects(&d);
+    assert_eq!((fx.len(), fx[0].id.as_str(), &fx[0].params["name"]), (1, "svg.filter", &json!("t")));
+    assert!(fx[0].params.get("axes").is_none(), "the document's axes: {:?}", fx[0].params);
+    let (d, w) = open(
+        r##"<defs><filter id="t"><feTurbulence baseFrequency="0.05"/></filter></defs><rect width="60" height="40" transform="translate(10 20) scale(2) rotate(30)" filter="url(#t)"/>"##,
+    );
+    assert!(w.is_empty(), "{w:?}");
+    let fx = effects(&d);
+    assert_eq!(fx.len(), 1);
+    let p = &fx[0].params;
+    let (c, s) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
+    let num = |v: &serde_json::Value| v.as_f64().unwrap();
+    assert!((num(&p["scale"]) - 2.0).abs() < 1e-6 && p["origin"] == json!([10.0, 20.0]), "{p}");
+    let axes: Vec<f64> = p["axes"].as_array().unwrap().iter().map(num).collect();
+    assert!(axes.iter().zip([c, s, -s, c]).all(|(a, b)| (a - b).abs() < 1e-6), "{axes:?}");
+    // Skewed, and scaled unevenly: the axes keep both.
+    let (d, w) = open(
+        r##"<defs><filter id="t"><feTurbulence baseFrequency="0.05"/></filter></defs><rect width="60" height="40" transform="skewX(45)" filter="url(#t)"/><rect width="60" height="40" transform="scale(1 4)" filter="url(#t)"/>"##,
+    );
+    assert!(w.is_empty(), "{w:?}");
+    let all: Vec<Vec<f64>> =
+        art(&d).iter().flat_map(|n| &n.appearance.effects).map(|e| e.params["axes"].as_array().unwrap().iter().map(num).collect()).collect();
+    assert_eq!(all.len(), 2);
+    assert!(all.iter().any(|a| a.iter().zip([1.0, 0.0, 1.0, 1.0]).all(|(a, b)| (a - b).abs() < 1e-6)), "{all:?}");
+    assert!(all.iter().any(|a| a.iter().zip([0.5, 0.0, 0.0, 2.0]).all(|(a, b)| (a - b).abs() < 1e-6)), "{all:?}");
+    // Skewed so far that an axis would stretch past 1000 times: reported and left out.
+    let (d, w) = open(
+        r##"<defs><filter id="t"><feTurbulence baseFrequency="0.05"/></filter></defs><rect width="0.01" height="0.01" transform="skewX(89.95)" filter="url(#t)"/>"##,
+    );
+    assert!(w.iter().any(|w| w.contains("filter")), "{w:?}");
+    assert!(effects(&d).is_empty());
+    // Past the 0.001 to 1000 points a unit of the effect measures: reported and left out too.
+    let (d, w) = open(
+        r##"<defs><filter id="t"><feTurbulence baseFrequency="0.05"/></filter></defs><rect width="0.04" height="0.04" transform="scale(2000)" filter="url(#t)"/>"##,
+    );
+    assert!(w.iter().any(|w| w.contains("filter")), "{w:?}");
+    assert!(effects(&d).is_empty());
+}
+
+/// A filter on a turned object runs in the object's user space (SVG 1.1 measures its lengths
+/// there): opened, it draws as the same filter does on the same art drawn unturned with its offset
+/// turned by hand.
+#[test]
+fn a_filter_on_a_turned_object_draws_in_its_user_space() {
+    let filter = |dx: f64, dy: f64| {
+        format!(
+            r#"<filter id="m" x="-1" y="-1" width="3" height="3"><feOffset dx="{dx}" dy="{dy}"/><feColorMatrix type="hueRotate" values="90"/></filter>"#
+        )
+    };
+    let turned = format!(
+        r##"<defs>{}</defs><rect x="60" y="30" width="40" height="40" fill="#08f" transform="rotate(30 80 50)" filter="url(#m)"/>"##,
+        filter(24.0, 0.0)
+    );
+    let (d, w) = open(&turned);
+    assert!(w.is_empty(), "{w:?}");
+    assert_eq!(effects(&d).iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["svg.filter"]);
+    // The same square, its corners turned by hand, with the offset 24 along the turned x axis.
+    let (c, s) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
+    let corner = |x: f64, y: f64| format!("{},{}", 80.0 + c * (x - 80.0) - s * (y - 50.0), 50.0 + s * (x - 80.0) + c * (y - 50.0));
+    let reference = format!(
+        r##"<defs>{}</defs><polygon points="{} {} {} {}" fill="#08f" filter="url(#m)"/>"##,
+        filter(24.0 * c, 24.0 * s),
+        corner(60.0, 30.0),
+        corner(100.0, 30.0),
+        corner(100.0, 70.0),
+        corner(60.0, 70.0)
+    );
+    let canvas = render_artboard(&d);
+    // The moved square lies beyond where it was: its center, turned and moved, is near (100.8, 62).
+    assert!(canvas.over_white(101, 62) != [255, 255, 255], "drawn where the offset puts it");
+    assert_similar(&canvas, &resvg_render(&svg(&reference), 200, 120), 40.0, 0.02);
+}
+
+#[test]
+fn a_filter_and_a_clip_on_one_object_filter_first() {
+    let body = r##"<defs><filter id="b"><feGaussianBlur stdDeviation="4"/></filter><clipPath id="c"><rect x="60" y="40" width="40" height="40"/></clipPath></defs>
+        <rect x="50" y="30" width="60" height="60" fill="#08f" filter="url(#b)" clip-path="url(#c)"/>"##;
+    let (d, w) = open(body);
+    assert!(w.is_empty(), "{w:?}");
+    let a = art(&d);
+    assert!(matches!(a[0].kind, NodeKind::Group { clip: true, .. }) && a[0].appearance.effects.is_empty());
+    assert!(a.iter().any(|n| n.appearance.effects.iter().any(|e| e.id == "blur.gaussian")));
+    assert_similar(&render_artboard(&d), &resvg_render(&svg(body), 200, 120), 40.0, 0.02);
+}
+
+#[test]
+fn exported_effects_import_as_the_same_effects() {
+    let fx = |id: &str, p: serde_json::Value| Effect { id: id.into(), params: p, visible: true };
+    let cases = [
+        vec![fx("stylize.dropShadow", json!({"x": 7.0, "y": -3.0, "blur": 5.0, "opacity": 60.0, "color": "#203040"}))],
+        vec![fx("stylize.dropShadow", json!({"x": 7.0, "y": -3.0, "blur": 5.0, "opacity": 60.0, "shade": "darkness", "darkness": 40.0}))],
+        vec![fx("stylize.outerGlow", json!({"blur": 8.0, "color": "#ffcc00", "opacity": 80.0}))],
+        vec![fx("stylize.innerGlow", json!({"blur": 6.0, "color": "#ffffff", "source": "edge", "mode": "normal"}))],
+        vec![fx("stylize.innerGlow", json!({"blur": 6.0, "color": "#00ff00", "source": "center", "mode": "multiply"}))],
+        vec![fx("stylize.feather", json!({"radius": 4.0}))],
+        // Stacked: the first innermost.
+        vec![fx("blur.gaussian", json!({"radius": 3.0})), fx("stylize.dropShadow", json!({"x": 2.0, "y": 2.0, "blur": 1.0}))],
+    ];
+    for effects in cases {
+        let mut d = Document::new(200.0, 120.0);
+        let mut n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(50.0, 30.0, 110.0, 90.0)), Appearance::default_art());
+        n.appearance.effects = effects.clone();
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, n).unwrap();
+        let (back, w) = import_with_report(&export(&d, &ExportOptions::default())).unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        let got = vectorcraft_effects::raster_effects(&art(&back)[0].appearance.effects);
+        assert_eq!(got, vectorcraft_effects::raster_effects(&effects), "{effects:?}");
+    }
+}
+
+#[test]
+fn a_drop_shadow_with_darkness_exports_as_the_canvas_draws_it() {
+    let mut d = Document::new(200.0, 120.0);
+    let mut n = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(40.0, 20.0, 100.0, 70.0)),
+        Appearance::basic(Paint::solid(Color::rgb(0.8, 0.4, 0.2)), Paint::None, 0.0),
+    );
+    let shadow = json!({"x": 30.0, "y": 30.0, "blur": 0.0, "opacity": 100.0, "mode": "normal", "shade": "darkness", "darkness": 25.0});
+    n.appearance.effects = vec![Effect { id: "stylize.dropShadow".into(), params: shadow, visible: true }];
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, n).unwrap();
+    let svg = export(&d, &ExportOptions::default());
+    let (canvas, exported) = (render_artboard(&d), resvg_render(&svg, 200, 120));
+    // An intermediate color distinguishes subtraction from proportional darkening.
+    for img in [&canvas, &exported] {
+        let [r, g, b] = img.over_white(115, 90);
+        assert!(r.abs_diff(140) <= 2 && g.abs_diff(38) <= 2 && b <= 2, "{:?}", [r, g, b]);
+    }
+    assert_similar(&canvas, &exported, 40.0, 0.02);
+}
+
+#[test]
+fn an_exported_outer_glow_round_faint_art_draws_as_the_canvas_does() {
+    // GUARDS: the export's glow blurs a solid silhouette like the renderer, not the art's faint alpha.
+    let mut d = Document::new(200.0, 120.0);
+    let mut n = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(70.0, 40.0, 130.0, 80.0)),
+        Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+    );
+    n.appearance.fill_mut().unwrap().opacity = 0.2;
+    n.appearance.effects = vec![Effect {
+        id: "stylize.outerGlow".into(),
+        params: json!({"blur": 12.0, "color": "#ff0000", "opacity": 100.0, "mode": "normal"}),
+        visible: true,
+    }];
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, n).unwrap();
+    let svg = export(&d, &ExportOptions::default());
+    assert_similar(&render_artboard(&d), &resvg_render(&svg, 200, 120), 40.0, 0.02);
+}
+
+/// A blue square of `opacity` and `blend` with `effects`, over a yellow square as large as it when
+/// `backdrop`.
+fn faded_square(opacity: f32, blend: BlendMode, effects: &[Effect], backdrop: bool) -> Document {
+    let mut d = Document::new(200.0, 120.0);
+    let l = d.layers[0].id;
+    let mut square = |color: Color| {
+        let shape = shapes::rectangle(Rect::new(70.0, 30.0, 130.0, 90.0));
+        Node::path(d.alloc_id(), shape, Appearance::basic(Paint::solid(color), Paint::None, 0.0))
+    };
+    let mut nodes = vec![];
+    if backdrop {
+        nodes.push(square(Color::rgb(1.0, 1.0, 0.0)));
+    }
+    let mut n = square(Color::rgb(0.0, 0.0, 1.0));
+    n.opacity = opacity;
+    n.blend = blend;
+    n.appearance.effects = effects.to_vec();
+    nodes.push(n);
+    for (i, n) in nodes.into_iter().enumerate() {
+        d.insert(Some(l), i, n).unwrap();
+    }
+    d
+}
+
+/// An object's opacity and blend mode apply to it together with its shadows, glows, blurs and
+/// feathers: the outermost filter's group has them, not the art inside it.
+#[test]
+fn exported_effects_fade_and_blend_with_their_object() {
+    let fx = |id: &str, p: serde_json::Value| Effect { id: id.into(), params: p, visible: true };
+    let glow = fx("stylize.outerGlow", json!({"blur": 8.0, "color": "#ffff00", "opacity": 100.0, "mode": "normal"}));
+    let shadow = fx("stylize.dropShadow", json!({"x": 5.0, "y": 5.0, "blur": 2.0, "color": "#ff0000", "opacity": 100.0, "mode": "normal"}));
+    let blur = fx("blur.gaussian", json!({"radius": 2.0}));
+    let feather = fx("stylize.feather", json!({"radius": 4.0}));
+    // A full turn of hue keeps the color.
+    let turn = r#"<filter id="m" x="-1" y="-1" width="3" height="3"><feOffset dx="10"/><feColorMatrix type="hueRotate" values="360"/></filter>"#;
+    let own = fx("svg.filter", json!({ "xml": turn }));
+    // Half the square's blue over white: neither the glow nor the shadow shows through the square.
+    for effects in [vec![glow.clone()], vec![shadow.clone()], vec![blur, glow], vec![feather], vec![own]] {
+        let d = faded_square(0.5, BlendMode::Normal, &effects, false);
+        let out = export(&d, &ExportOptions::default());
+        assert_eq!(out.matches(" opacity=\"0.5\"").count(), 1, "{effects:?}: {out}");
+        assert_eq!(out.matches("<g filter=\"url(#").count(), effects.len(), "{effects:?}: {out}");
+        let first = out.lines().find(|l| l.contains("<g filter=\"url(#")).unwrap();
+        assert!(first.contains(" opacity=\"0.5\""), "{effects:?}: {out}");
+        let (canvas, exported) = (render_artboard(&d), resvg_render(&out, 200, 120));
+        for img in [&canvas, &exported] {
+            let [r, g, b] = img.over_white(100, 60);
+            assert!(r.abs_diff(128) <= 3 && g.abs_diff(128) <= 3 && b >= 252, "{effects:?}: {:?}", [r, g, b]);
+        }
+        assert_similar(&canvas, &exported, 40.0, 0.02);
+        let (back, w) = import_with_report(&out).unwrap();
+        assert!(w.is_empty(), "{effects:?}: {w:?}");
+        let a = art(&back);
+        assert_eq!(a.len(), 1, "{effects:?}: {a:?}");
+        assert_eq!((a[0].opacity, a[0].blend, a[0].appearance.effects.len()), (0.5, BlendMode::Normal, effects.len()), "{effects:?}");
+    }
+    // Blue multiplied by the yellow behind it is black, although the filter is a group of its own.
+    let d = faded_square(1.0, BlendMode::Multiply, std::slice::from_ref(&shadow), true);
+    let out = export(&d, &ExportOptions::default());
+    for img in [&render_artboard(&d), &resvg_render(&out, 200, 120)] {
+        let c = img.over_white(100, 60);
+        assert!(c.iter().all(|v| *v <= 3), "{c:?}: {out}");
+    }
+    let (back, _) = import_with_report(&out).unwrap();
+    let a = art(&back);
+    assert_eq!(a.len(), 2, "{a:?}");
+    let blended: Vec<_> = a.iter().filter(|n| n.blend == BlendMode::Multiply).collect();
+    assert!(matches!(blended.as_slice(), [n] if n.appearance.effects.len() == 1), "{a:?}");
+    // SVG Tiny has no filters: the object keeps its opacity.
+    let tiny = ExportOptions { profile: vectorcraft_svg::Profile::Tiny12, ..Default::default() };
+    let out = export(&faded_square(0.5, BlendMode::Normal, &[shadow], false), &tiny);
+    assert!(!out.contains("<g filter") && out.matches(" opacity=\"0.5\"").count() == 1, "{out}");
+}
+
+/// A document with one red rectangle whose only effect is the SVG filter `xml`.
+fn filtered_rect(xml: &str) -> Document {
+    let mut d = Document::new(200.0, 120.0);
+    let mut n = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(40.0, 20.0, 100.0, 70.0)),
+        Appearance::basic(Paint::solid(Color::rgb(0.9, 0.1, 0.1)), Paint::None, 0.0),
+    );
+    n.appearance.effects = vec![Effect { id: "svg.filter".into(), params: json!({ "xml": xml }), visible: true }];
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, n).unwrap();
+    d
+}
+
+/// An SVG filter in a scaled, turned or skewed user space is written live: the filter's user space
+/// is a group's transform, and the art is written in document coordinates in a group inside the
+/// filter that maps it back, so its stroke keeps its width. Opened again, it is the same effect
+/// and draws as the canvas drew it.
+#[test]
+fn an_exported_turned_filter_opens_as_the_same_effect() {
+    let xml = r#"<filter id="m" x="-1" y="-1" width="3" height="3"><feOffset dx="10"/><feColorMatrix type="hueRotate" values="90"/></filter>"#;
+    for (scale, axes) in [(2.0, json!([0.8, 0.6, -0.6, 0.8])), (1.0, json!([1.0, 0.0, 0.5, 1.0])), (0.5, serde_json::Value::Null)] {
+        let mut d = Document::new(200.0, 120.0);
+        let mut n = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(40.0, 20.0, 100.0, 70.0)),
+            Appearance::basic(Paint::solid(Color::rgb(0.9, 0.1, 0.1)), Paint::solid(Color::BLACK), 4.0),
+        );
+        let mut params = json!({ "xml": xml, "scale": scale, "origin": [30.0, 10.0] });
+        if !axes.is_null() {
+            params["axes"] = axes.clone();
+        }
+        n.appearance.effects = vec![Effect { id: "svg.filter".into(), params, visible: true }];
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, n).unwrap();
+        let out = export(&d, &ExportOptions::default());
+        assert!(out.contains("<g filter=\"url(#") && !out.contains("<image"), "{out}");
+        assert!(out.contains("stroke-width=\"4\""), "the stroke keeps its width: {out}");
+        let (back, w) = import_with_report(&out).unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        let fx = effects(&back);
+        assert_eq!(fx.len(), 1, "{out}");
+        let num = |v: &serde_json::Value| v.as_f64().unwrap();
+        assert!((num(&fx[0].params["scale"]) - scale).abs() < 1e-6, "{:?}", fx[0].params);
+        let origin: Vec<f64> = fx[0].params["origin"].as_array().unwrap().iter().map(num).collect();
+        assert!((origin[0] - 30.0).abs() < 1e-6 && (origin[1] - 10.0).abs() < 1e-6, "{origin:?}");
+        match fx[0].params.get("axes") {
+            Some(got) => {
+                let got: Vec<f64> = got.as_array().unwrap().iter().map(num).collect();
+                let want: Vec<f64> = axes.as_array().unwrap().iter().map(num).collect();
+                assert_eq!((got.len(), want.len()), (4, 4), "{got:?}");
+                assert!(got.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-6), "{got:?}");
+            }
+            None => assert!(axes.is_null(), "{:?}", fx[0].params),
+        }
+        assert_similar(&render_artboard(&d), &render_artboard(&back), 40.0, 0.02);
+    }
+    // A user space stretched 10,000 times along x: the inverse transform holds 0.0001, which the
+    // export's three decimals would round to 0, and the art still opens at its place.
+    let mut d = Document::new(200.0, 120.0);
+    let mut n = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(40.0, 20.0, 100.0, 70.0)),
+        Appearance::basic(Paint::solid(Color::rgb(0.9, 0.1, 0.1)), Paint::None, 0.0),
+    );
+    let xml = r#"<filter id="k"><feColorMatrix type="hueRotate" values="90"/></filter>"#;
+    let params = json!({ "xml": xml, "scale": 10.0, "axes": [1000.0, 0.0, 0.0, 1.0] });
+    n.appearance.effects = vec![Effect { id: "svg.filter".into(), params, visible: true }];
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, n).unwrap();
+    let out = export(&d, &ExportOptions::default());
+    let (back, w) = import_with_report(&out).unwrap();
+    assert!(w.is_empty(), "{w:?}");
+    let bounds = |d: &Document| art(d).iter().find_map(|n| n.path_data().and_then(|p| p.bounds())).unwrap();
+    let (a, b) = (bounds(&d), bounds(&back));
+    assert!((a.x0 - b.x0).abs() < 1e-3 && (a.x1 - b.x1).abs() < 1e-3 && (a.y1 - b.y1).abs() < 1e-3, "{a:?} {b:?}: {out}");
+}
+
+/// SVG 1.1 export writes an SVG filter's image reference as `xlink:href`, and it imports back.
+#[test]
+fn an_exported_filter_image_has_an_xlink_reference() {
+    let data = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
+    let xml = format!(r#"<filter id="i"><feImage href="{data}"/><feComposite in2="SourceGraphic" operator="in"/></filter>"#);
+    let d = filtered_rect(&xml);
+    let svg = export(&d, &ExportOptions::default());
+    assert!(svg.contains(&format!(r#"<feImage xlink:href="{data}"/>"#)), "{svg}");
+    assert!(!svg.contains(" href="), "{svg}");
+    let (back, w) = import_with_report(&svg).unwrap();
+    assert!(w.is_empty(), "{w:?}");
+    match vectorcraft_effects::raster_effects(&effects(&back)).as_slice() {
+        [RasterFx::Pixel(vectorcraft_effects::PixelFx::Svg(f))] => {
+            assert!(f.xml().contains(&format!(r#"<feImage href="{data}"/>"#)), "the filter as it is drawn: {}", f.xml())
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// SVG export writes a filter only in a form SVG import reads back. A filter at the size limit,
+/// whose id or region written out would make it longer, is left out of the SVG with the other pixel
+/// effects (exports that turn pixel effects into images draw it as an image), and the SVG opens
+/// without a filter that import can't read.
+#[test]
+fn an_exported_filter_is_one_import_reads_back() {
+    let max = vectorcraft_doc::SvgFilter::MAX_XML;
+    let close = r#""/><feComposite in2="SourceGraphic" operator="in"/></filter>"#;
+    let short_id = r##"<filter id="r"><feFlood flood-color="#ff0000" result=""##;
+    let measured =
+        r##"<filter id="r" filterUnits="userSpaceOnUse" x="-10%" y="-10%" width="120%" height="120%"><feFlood flood-color="#ff0000" result=""##;
+    for open in [short_id, measured] {
+        let xml = format!("{open}{}{close}", "a".repeat(max - open.len() - close.len()));
+        let d = filtered_rect(&xml);
+        assert_eq!(effects(&d).len(), 1);
+        let svg = export(&d, &ExportOptions::default());
+        assert!(!svg.contains("<filter"), "{open}");
+        let (_, w) = import_with_report(&svg).unwrap();
+        assert!(w.is_empty(), "{open}: {w:?}");
+    }
+    // A shorter one is written and read back.
+    let xml = format!("{short_id}{}{close}", "a".repeat(max - 64 - short_id.len() - close.len()));
+    let svg = export(&filtered_rect(&xml), &ExportOptions::default());
+    let (back, w) = import_with_report(&svg).unwrap();
+    assert!(w.is_empty(), "{w:?}");
+    assert_eq!(effects(&back).iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["svg.filter"]);
+}
+
+/// With the Latin-1 encoding, export writes each character past U+00FF as a character reference,
+/// which import counts as text. A filter is measured with those references in either encoding: one
+/// that passes the limit with them is left out of both, and one that fits with them is written live
+/// in Latin-1 and read back.
+#[test]
+fn an_exported_filter_counts_the_references_latin1_writes() {
+    let open = r##"<filter id="r"><feFlood flood-color="#ff0000" result=""##;
+    let close = r#""/><feComposite in2="SourceGraphic" operator="in"/></filter>"#;
+    let max = vectorcraft_doc::SvgFilter::MAX_XML;
+    let latin1 = ExportOptions { encoding: vectorcraft_svg::Encoding::Latin1, ..ExportOptions::default() };
+    // `国` takes three bytes as UTF-8 and eight as `&#x56FD;`.
+    let xml = format!("{open}{}{close}", "\u{56FD}".repeat((max / 2 - open.len() - close.len()) / 3));
+    let d = filtered_rect(&xml);
+    assert_eq!(effects(&d).len(), 1);
+    assert!(!export(&d, &ExportOptions::default()).contains("<filter"), "its references pass the limit");
+    let svg = export(&d, &latin1);
+    assert!(!svg.contains("<filter"), "its references pass the limit");
+    let (_, w) = import_with_report(&svg).unwrap();
+    assert!(w.is_empty(), "{w:?}");
+    // One that fits with its references.
+    let xml = format!("{open}{}{close}", "\u{56FD}".repeat((max - 64 - open.len() - close.len()) / 8));
+    let svg = export(&filtered_rect(&xml), &latin1);
+    assert!(svg.contains("&#x56FD;"), "the references are written");
+    let (back, w) = import_with_report(&svg).unwrap();
+    assert!(w.is_empty(), "{w:?}");
+    assert_eq!(effects(&back).iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["svg.filter"]);
+}
+
+/// SVG 1.1 has no `feDropShadow`: export writes the SVG 1.1 primitives it stands for, which draw
+/// as the canvas draws the shadow and import back as a filter that draws the same.
+#[test]
+fn an_exported_svg_drop_shadow_is_svg_1_1_and_draws_as_the_canvas_does() {
+    let xml = r##"<filter id="s" filterUnits="userSpaceOnUse" x="0" y="0" width="200" height="120"><feDropShadow dx="12" dy="9" stdDeviation="3" flood-color="#0040ff" flood-opacity="0.7"/></filter>"##;
+    let d = filtered_rect(xml);
+    let svg = export(&d, &ExportOptions::default());
+    assert!(!svg.contains("feDropShadow") && svg.contains("<feGaussianBlur") && svg.contains("<feMerge"), "{svg}");
+    let canvas = render_artboard(&d);
+    // The shadow, beside the art.
+    let [r, g, b] = canvas.over_white(105, 75);
+    assert!(b > 150 && r < 200 && g < 200, "{:?}", [r, g, b]);
+    assert_similar(&canvas, &resvg_render(&svg, 200, 120), 40.0, 0.02);
+    let (back, w) = import_with_report(&svg).unwrap();
+    assert!(w.is_empty(), "{w:?}");
+    assert_eq!(effects(&back).iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["svg.filter"]);
+    assert_similar(&canvas, &render_artboard(&back), 40.0, 0.02);
+}
+
+#[test]
+fn symbols_and_effects_export_import_export_is_stable() {
+    // A doc with a symbol instance carrying a shadow: export → import → export is stable.
+    let mut d = Document::new(200.0, 120.0);
+    let dot = Node::path(
+        d.alloc_id(),
+        shapes::ellipse(Rect::new(0.0, 0.0, 20.0, 20.0)),
+        Appearance::basic(Paint::solid(Color::rgb8(200, 30, 30)), Paint::None, 0.0),
+    );
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Dot".into(), art: Arc::new(dot) });
+    let l = d.layers[0].id;
+    for x in [10.0, 60.0] {
+        let id = d.alloc_id();
+        d.insert(Some(l), usize::MAX, Node::new(id, NodeKind::SymbolInstance { symbol: "Dot".into(), xf: craft_geom::Affine::translate((x, 40.0)) }))
+            .unwrap();
+    }
+    let mut blurred = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(120.0, 30.0, 180.0, 90.0)), Appearance::default_art());
+    blurred.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({"x": 3.0, "y": 3.0, "blur": 2.0}), visible: true });
+    d.insert(Some(l), usize::MAX, blurred).unwrap();
+    let opts = ExportOptions { object_ids: vectorcraft_svg::ObjectIds::Minimal, ..Default::default() };
+    let first = export(&d, &opts);
+    let second = export(&import(&first).unwrap(), &opts);
+    let strip = |s: &str| s.lines().filter(|l| !l.contains("<title>")).collect::<Vec<_>>().join("\n");
+    assert_eq!(strip(&first), strip(&second));
+}

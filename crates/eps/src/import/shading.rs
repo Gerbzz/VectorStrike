@@ -5,14 +5,14 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, Point};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::live::GradientMesh;
 use vectorcraft_doc::{Node, NodeId, NodeKind};
-use vectorcraft_geom::{Affine, Point};
 
 use super::graphics::Space;
 use super::interp::{Interp, matrix_of};
-use super::obj::{DictRef, Key, Obj, PsError, Res, ps_err};
+use super::obj::{DictRef, Key, Obj, PsError, Res, clamp_between, ps_err};
 
 /// Most patches (or triangles) one shading makes: past it, it is left out with a warning.
 const MAX_PATCHES: usize = 4096;
@@ -22,6 +22,9 @@ const FUNCTION_GRID: u32 = 16;
 const MAX_SAMPLES: usize = 1 << 24;
 /// Most outputs (colour components) a sampled function has.
 const MAX_OUTPUTS: usize = 32;
+/// Most samples one value of a sampled function is interpolated from: inputs past it take the
+/// nearest sample.
+const MAX_TAPS: usize = 256;
 /// Work one patch costs against the operation budget.
 const PATCH_OPS: u64 = 64;
 
@@ -112,6 +115,15 @@ impl Interp<'_> {
     /// Paint shading `sh` (types 1, 4–7) as gradient meshes, `m` mapping shading space onto the
     /// document, under the current clip.
     pub fn mesh_fill(&mut self, sh: &DictRef, m: Affine) -> Res {
+        if let Some(node) = self.mesh_art(sh, m)? {
+            let clips = self.g.clips.clone();
+            self.out.push(node, &clips);
+        }
+        Ok(())
+    }
+
+    /// The object [`Self::mesh_fill`] adds; `None` when the shading has no mesh to draw.
+    pub fn mesh_art(&mut self, sh: &DictRef, m: Affine) -> Res<Option<Node>> {
         let get = |k: &str| sh.borrow().get(&Key::name(k)).cloned();
         let kind = get("ShadingType").and_then(|o| o.as_num()).unwrap_or(0.0);
         let space = self.space_of(&get("ColorSpace").ok_or(PsError::Ps("undefined", "ColorSpace".into()))?, 0)?;
@@ -119,12 +131,12 @@ impl Interp<'_> {
         let meshes = if kind == 1.0 { self.function_mesh(sh, &space, m)? } else { self.patch_mesh(sh, kind, &space, function.as_ref(), m)? };
         let Some(meshes) = meshes else {
             self.out.warn(TOO_MANY_PATCHES);
-            return Ok(());
+            return Ok(None);
         };
         let mut nodes: Vec<Node> = meshes.into_iter().map(|g| Node::new(NodeId(0), NodeKind::Mesh(g))).collect();
-        let node = match nodes.len() {
-            0 => return Ok(()),
-            1 => nodes.swap_remove(0),
+        Ok(match nodes.len() {
+            0 => None,
+            1 => Some(nodes.swap_remove(0)),
             _ => {
                 let children = nodes
                     .into_iter()
@@ -133,12 +145,9 @@ impl Interp<'_> {
                         Arc::new(n)
                     })
                     .collect();
-                Node::group(NodeId(0), children)
+                Some(Node::group(NodeId(0), children))
             }
-        };
-        let clips = self.g.clips.clone();
-        self.out.push(node, &clips);
-        Ok(())
+        })
     }
 
     /// The colour of a vertex's values `v`: through the shading's function when it has one.
@@ -155,6 +164,7 @@ impl Interp<'_> {
 
     /// A function-based shading (type 1) sampled on a grid over its domain.
     fn function_mesh(&mut self, sh: &DictRef, space: &Space, m: Affine) -> Res<Option<Vec<GradientMesh>>> {
+        self.spend_numbers(sh, &["Domain"])?;
         let get = |k: &str| sh.borrow().get(&Key::name(k)).cloned();
         let domain: Vec<f64> = get("Domain").and_then(|o| o.items().map(|i| i.borrow().iter().filter_map(Obj::as_num).collect())).unwrap_or_default();
         let [x0, x1, y0, y1] = <[f64; 4]>::try_from(domain).unwrap_or([0.0, 1.0, 0.0, 1.0]);
@@ -183,10 +193,14 @@ impl Interp<'_> {
         let get = |k: &str| sh.borrow().get(&Key::name(k)).cloned();
         let bytes = match get("DataSource").ok_or(PsError::Ps("undefined", "DataSource".into()))? {
             Obj::Array { items, .. } => {
+                self.spend_items(items.len())?;
                 let v: Option<Vec<f64>> = items.borrow().iter().map(Obj::as_num).collect();
                 return Ok(Vertices::Nums(v.ok_or(PsError::Ps("typecheck", "DataSource".into()))?, 0));
             }
-            Obj::Str(s) => s.to_vec(),
+            Obj::Str(s) => {
+                self.spend_bytes(s.len())?;
+                s.to_vec()
+            }
             Obj::File { stream, .. } => self.peek_all(&stream)?,
             _ => return ps_err("typecheck", "DataSource"),
         };
@@ -195,6 +209,7 @@ impl Interp<'_> {
             return ps_err("rangecheck", "BitsPerCoordinate");
         };
         let flag = if flags { bits("BitsPerFlag").ok_or(PsError::Ps("rangecheck", "BitsPerFlag".into()))? } else { 0 };
+        self.spend_numbers(sh, &["Decode"])?;
         let decode: Vec<f64> = get("Decode").and_then(|o| o.items().map(|i| i.borrow().iter().filter_map(Obj::as_num).collect())).unwrap_or_default();
         Ok(Vertices::Packed(Packed { bytes, at: 0, flag, coord, comp, decode }))
     }
@@ -312,8 +327,8 @@ impl Interp<'_> {
         Ok(Some(out))
     }
 
-    /// A sampled function (type 0) at `x`: the samples around it, interpolated linearly for
-    /// one input, the nearest one for more.
+    /// A sampled function (type 0) at `x`: the samples around it, interpolated (multilinearly,
+    /// or by cubics for `Order 3`).
     pub(super) fn sampled(&mut self, f: &DictRef, x: &[f64]) -> Res<Vec<f64>> {
         let get = |k: &str| f.borrow().get(&Key::name(k)).cloned();
         let nums =
@@ -330,8 +345,12 @@ impl Interp<'_> {
         if size.iter().take(m).try_fold(1usize, |acc, s| acc.checked_mul(*s as usize)).is_none_or(|t| t > MAX_SAMPLES) {
             return ps_err("limitcheck", "Size");
         }
+        // Copying the samples is work too: a shading evaluates its function once for each stop.
         let bytes = match get("DataSource") {
-            Some(Obj::Str(s)) => s.to_vec(),
+            Some(Obj::Str(s)) => {
+                self.spend_bytes(s.len())?;
+                s.to_vec()
+            }
             Some(Obj::File { stream, .. }) => self.peek_all(&stream)?,
             _ => return ps_err("typecheck", "DataSource"),
         };
@@ -348,7 +367,7 @@ impl Interp<'_> {
                 decode.get(2 * j + 1).or(range.get(2 * j + 1)).copied().unwrap_or(1.0),
             );
             let (r0, r1) = (range.get(2 * j).copied().unwrap_or(0.0), range.get(2 * j + 1).copied().unwrap_or(1.0));
-            (d0 + raw * (d1 - d0) / max).clamp(r0.min(r1), r0.max(r1))
+            clamp_between(d0 + raw * (d1 - d0) / max, r0, r1)
         };
         // Each input into sample space.
         let mut pos = Vec::with_capacity(m);
@@ -356,21 +375,72 @@ impl Interp<'_> {
             let (a, b) = (domain.get(2 * i).copied().unwrap_or(0.0), domain.get(2 * i + 1).copied().unwrap_or(1.0));
             let s = size.get(i).copied().unwrap_or(1.0);
             let (e0, e1) = (encode.get(2 * i).copied().unwrap_or(0.0), encode.get(2 * i + 1).copied().unwrap_or(s - 1.0));
-            let xi = x.get(i).copied().unwrap_or(a).clamp(a.min(b), a.max(b));
+            let xi = clamp_between(x.get(i).copied().unwrap_or(a), a, b);
             let e = if b != a { e0 + (xi - a) * (e1 - e0) / (b - a) } else { e0 };
-            pos.push(e.clamp(0.0, s - 1.0));
+            pos.push(clamp_between(e, 0.0, s - 1.0));
         }
-        if let ([p], Some(s)) = (pos.as_slice(), size.first()) {
-            let (lo, hi) = (p.floor() as usize, (p.ceil() as usize).min(*s as usize - 1));
-            let t = p - p.floor();
-            return Ok((0..outs).map(|j| sample(lo, j) * (1.0 - t) + sample(hi, j) * t).collect());
-        }
-        let mut index = 0;
-        let mut stride = 1;
+        // The samples each input reads and their weights: the two around it (linear), or the
+        // four around it for `Order 3` (cubic). The result is their tensor product.
+        let cubic = get("Order").and_then(|o| o.as_num()) == Some(3.0);
+        let mut taps: Vec<Vec<(usize, f64)>> = Vec::with_capacity(m);
+        let mut combos = 1usize;
         for (i, p) in pos.iter().enumerate() {
-            index += p.round() as usize * stride;
-            stride *= size.get(i).copied().unwrap_or(1.0) as usize;
+            let last = size.get(i).copied().unwrap_or(1.0) as usize - 1;
+            let lo = p.floor() as usize;
+            let t = p - p.floor();
+            let at = |k: isize| (lo as isize + k).clamp(0, last as isize) as usize;
+            let w: Vec<(usize, f64)> = if t == 0.0 || last == 0 {
+                vec![(lo.min(last), 1.0)]
+            } else if cubic && combos.saturating_mul(4) <= MAX_TAPS {
+                catmull_rom(t).into_iter().zip(-1..=2).map(|(w, k)| (at(k), w)).collect()
+            } else if combos.saturating_mul(2) <= MAX_TAPS {
+                vec![(at(0), 1.0 - t), (at(1), t)]
+            } else {
+                // Too many inputs between samples to interpolate them all: the nearest (a
+                // fractional `Size` can put it past the last sample).
+                vec![((p.round() as usize).min(last), 1.0)]
+            };
+            combos = combos.saturating_mul(w.len());
+            taps.push(w);
         }
-        Ok((0..outs).map(|j| sample(index, j)).collect())
+        // Each combination of taps reads one sample of every output.
+        self.spend(combos.saturating_mul(outs) as u64)?;
+        let mut out = vec![0.0; outs];
+        let mut digits = vec![0usize; m];
+        loop {
+            let (mut index, mut stride, mut weight) = (0usize, 1usize, 1.0);
+            for (i, (tap, d)) in taps.iter().zip(&digits).enumerate() {
+                let (k, w) = tap.get(*d).copied().unwrap_or((0, 0.0));
+                index += k * stride;
+                weight *= w;
+                stride *= size.get(i).copied().unwrap_or(1.0) as usize;
+            }
+            if weight != 0.0 {
+                for (j, o) in out.iter_mut().enumerate() {
+                    *o += weight * sample(index, j);
+                }
+            }
+            // The next combination, the first input varying fastest.
+            let Some(i) = digits.iter().zip(&taps).position(|(d, t)| d + 1 < t.len()) else { break };
+            for d in digits.iter_mut().take(i) {
+                *d = 0;
+            }
+            if let Some(d) = digits.get_mut(i) {
+                *d += 1;
+            }
+        }
+        // A cubic overshoots between samples of different slopes: kept in the range.
+        Ok(out
+            .into_iter()
+            .enumerate()
+            .map(|(j, v)| clamp_between(v, range.get(2 * j).copied().unwrap_or(0.0), range.get(2 * j + 1).copied().unwrap_or(1.0)))
+            .collect())
     }
+}
+
+/// The weights of the four samples around a point `t` of the way from the second to the third:
+/// the Catmull-Rom cubic, which passes through every sample with the slope of its neighbours.
+fn catmull_rom(t: f64) -> [f64; 4] {
+    let (t2, t3) = (t * t, t * t * t);
+    [(-t3 + 2.0 * t2 - t) / 2.0, (3.0 * t3 - 5.0 * t2 + 2.0) / 2.0, (-3.0 * t3 + 4.0 * t2 + t) / 2.0, (t3 - t2) / 2.0]
 }

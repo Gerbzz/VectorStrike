@@ -1,845 +1,674 @@
-//! The Properties panel: context-sensitive sections like Illustrator's.
+//! The Properties panel: sections that change with the selection.
 
+use std::sync::Arc;
+
+use craft::behavior::{ColumnWidth, IconId, Proposal};
+use craft::ui::buttons::{Button, IconButton};
+use craft::ui::contract::{BodyCx, LabelScheme, Pad, Props as _, Show as _, ShowContainer as _};
+use craft::ui::layout_components::{Grid, Row, Stack};
+use craft::ui::patterns::panels::Inspector;
+
+use craft::ui::runtime::commands::CommandRef;
+use craft::ui::sections::{HeaderStrength, Panel};
 use egui::Ui;
-use serde_json::json;
-use vectorcraft_doc::{LiveShape, NodeKind, Unit};
-use vectorcraft_engine::cmd::newdoc;
+use serde_json::{Value, json};
+use vectorcraft_doc::{LiveShape, Node, NodeKind};
 
-use super::{corner_radius_row, first_selected, pstate, set_pstate};
-use crate::theme::Tokens;
-use crate::widgets::{self, dim_label, divider, section_header};
-use crate::{VectorcraftApp, icons};
+use super::{first_selected, section};
+use crate::VectorcraftApp;
+use crate::i18n::LangExt as _;
 
-pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let t = Tokens::get(ui.ctx());
+/// Run-only state of the Properties panel.
+#[derive(Clone, Debug, Default)]
+pub struct PropertiesUi {
+    /// The Global Edit Options popover is open.
+    pub global_edit_open: bool,
+    /// The separate Quick Actions panel's Global Edit Options popover.
+    quick_actions_global_edit_open: bool,
+    /// The panel's More Options popover is open.
+    pub more_options_open: bool,
+    /// The cache of `appearance_section::edited_strokes_profiled`, keyed by (document uid, revision,
+    /// active Appearance row).
+    pub edited_profiled: Option<(ProfiledKey, bool)>,
+    /// The Quick Actions last listed, with the [`quick_actions_key`] they were listed at.
+    quick_actions: Option<(u64, Arc<[quick_actions::Shown]>)>,
+    /// The content, the icon preferences and whether Snap Options is hidden, as the sections were last measured for them.
+    measured: Option<(u64, crate::icons::ToolIcons, bool)>,
+    /// The document (uid, revision) the sections were last shown for.
+    revision: Option<(u64, u64)>,
+    /// An edit made during a drag whose sections are not measured yet.
+    measure_pending: bool,
+    /// The selection whose Transform field should take the focus when the panel shows it.
+    focus_selection: Option<SelectionFocus>,
+    /// The Stroke popover that the Appearance rows' Stroke link opens was open when the rows last ran.
+    pub(super) stroke_popover_open: bool,
+    /// The Tool Options value being typed or scrubbed, not committed yet.
+    tool_draft: Option<tool_section::ToolDraft>,
+}
+
+impl PropertiesUi {
+    /// Focus, edits and nested controls need a real body pass while they are active.
+    pub(crate) fn memo_pending(&self) -> bool {
+        self.focus_selection.is_some() || self.tool_draft.is_some() || self.global_edit_open || self.more_options_open || self.stroke_popover_open
+    }
+
+    /// The panel remeasures the edited sections when the interaction ends.
+    pub(crate) fn memo_measure_pending(&self) -> bool {
+        self.measure_pending
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SelectionFocus {
+    content: u64,
+    selection: vectorcraft_doc::Selection,
+    flyout_frame: Option<u64>,
+}
+
+impl SelectionFocus {
+    fn ready(&mut self, ui: &Ui, in_flyout: bool) -> bool {
+        field_ready(ui, in_flyout, &mut self.flyout_frame)
+    }
+}
+
+/// Whether a field drawn in this run of its panel can take a focus that a command asked for: not in a run that only
+/// measures. A newly opened flyout gives one of its group's controls the focus after it draws the panel, so a field
+/// `in_flyout` waits for the frame after the first one, which `flyout_frame` keeps.
+pub(crate) fn field_ready(ui: &Ui, in_flyout: bool, flyout_frame: &mut Option<u64>) -> bool {
+    if ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx()) {
+        return false;
+    }
+    let frame = ui.ctx().cumulative_frame_nr();
+    if in_flyout && *flyout_frame.get_or_insert(frame) == frame {
+        ui.ctx().request_repaint();
+        return false;
+    }
+    true
+}
+
+/// Reveal Properties and focus the Rotate field of the selected artwork once it is drawn.
+pub(crate) fn focus_selection(app: &mut VectorcraftApp) -> Result<Value, String> {
+    // A rejected command must not leave an earlier focus request waiting for the panel.
+    app.ui.properties_panel.focus_selection = None;
+    if app.ui.screen_mode >= 3 {
+        return Err("panels can't be shown in Presentation Mode".into());
+    }
+    if app.session.tool_id() == "artboard" || first_selected(app).is_none() || app.selection_box().is_none() {
+        return Err("select artwork with editable transform properties first".into());
+    }
+    if !crate::panel_docking::visible(app, "properties") {
+        crate::panel_docking::reveal_panel(app, "properties")?;
+    }
+    // Activate the requested tab even when another icon opened its group.
+    app.run("window.panel.activate", json!({"panel": "properties"}))?;
+    app.ui.properties_panel.focus_selection = Some(SelectionFocus {
+        content: content_key(app),
+        selection: app.session.active().map(|st| st.selection.clone()).unwrap_or_default(),
+        flyout_frame: None,
+    });
+    Ok(json!({"field": "rotate"}))
+}
+
+/// Discard a request after the shell has applied this pass's panel visibility.
+pub(crate) fn cancel_hidden_focus(app: &mut VectorcraftApp) {
+    cancel_inactive_focus(app);
+    if !crate::panel_docking::panels_shown(app) {
+        app.ui.properties_panel.focus_selection = None;
+    }
+}
+
+/// Discard a request when Properties closes, minimizes or loses its active tab. Shell visibility
+/// is checked after its pass so a queued reveal can finish before a hidden panel is rejected.
+pub(crate) fn cancel_inactive_focus(app: &mut VectorcraftApp) {
+    use crate::panel_docking::{flyout_tab, group_minimized, layout_of, showing};
+    let layout = layout_of(&app.ui);
+    if app.ui.properties_panel.focus_selection.is_some()
+        && (app.ui.screen_mode >= 3
+            || !showing(&app.ui, "properties")
+            || group_minimized(layout, "properties")
+            || flyout_tab(layout, "properties").is_some_and(|front| front != "properties"))
+    {
+        app.ui.properties_panel.focus_selection = None;
+    }
+}
+
+/// The key of [`PropertiesUi::edited_profiled`]: (document uid, revision, active Appearance row).
+type ProfiledKey = (u64, u64, Option<usize>);
+
+/// Two equal columns: the Quick Actions and the paired buttons of the sections.
+const HALVES: [ColumnWidth; 2] = [ColumnWidth::fill(1.0); 2];
+
+/// One Quick Actions button: its label and the command it runs.
+#[derive(Clone, Debug)]
+pub(crate) struct QuickAction {
+    /// The button's label.
+    pub label: &'static str,
+    /// The command the button runs.
+    pub command: &'static str,
+}
+
+/// The independently dockable panel exposing the Properties Quick Actions.
+pub(crate) const QUICK_ACTIONS_ID: &str = "quickActions";
+
+/// Show just the actions for the current document, artboard or artwork, using the same buttons
+/// as Properties. User-customized actions stay shared while a popover belongs to its own panel.
+pub(crate) fn show_quick_actions(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some(st) = app.session.active() else {
-        dim_label(ui, tl!("No document open"));
+        app.ui.properties_panel.quick_actions_global_edit_open = false;
+        super::empty_state(ui, "dc-actions", tl!("No document open"), tl!("Open a document to see its quick actions."));
         return;
     };
     let n_sel = st.selection.len();
+    let n_artboards = st.doc.artboards.len();
+    if app.session.tool_id() == "artboard" {
+        app.ui.properties_panel.quick_actions_global_edit_open = false;
+        artboard_sections::quick_actions_buttons(ui, n_artboards);
+    } else if let Some(first) = first_selected(app) {
+        if n_sel == 1 && matches!(&first.kind, NodeKind::Image(_)) {
+            super::image_trace::trace_button(app, ui);
+        }
+        quick_action_buttons(app, ui);
+        let mut open = app.ui.properties_panel.quick_actions_global_edit_open;
+        appearance_section::global_edit_row_with_flag(app, ui, &mut open);
+        app.ui.properties_panel.quick_actions_global_edit_open = open;
+    } else {
+        app.ui.properties_panel.quick_actions_global_edit_open = false;
+        if super::transform::selected_guides(app).is_some() {
+            super::empty_state(ui, "dc-actions", tl!("No Quick Actions"), tl!("Select artwork to see its quick actions."));
+        } else {
+            document_sections::quick_actions_buttons(ui);
+        }
+    }
+}
+
+/// The panel for what is selected: the selection's kind as its heading, then its sections (Edit
+/// Artboards' with the Artboard tool; with no art or ruler guide selected, the document's, after the active tool's Tool
+/// Options when no slice is selected either and the tool's options are a dialog
+/// ([`crate::toolbar::has_options_dialog`])).
+pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
+    super::transform::end_interrupted_rotate_preview(app, ui);
+    let inspector = Inspector::new(tl!("Properties")).title_strength(HeaderStrength::Quiet);
+    let Some(key) = target_key(app) else {
+        close_paint_popovers(app, ui);
+        // The panel's own empty state, inside the roomy pad: the inspector's notice has no pad of its own.
+        inspector.target("no-document").show(ui, |ui, _| {
+            super::empty_state(ui, "settings", tl!("No document open"), tl!("Open a document to see its properties."));
+        });
+        return;
+    };
+    let n_sel = app.session.active().map_or(0, |st| st.selection.len());
     let anchors = crate::chrome::anchor_controls(app);
     let first = first_selected(app);
     // Edit Artboards (the Artboard tool): the active artboard, whatever is selected.
     let editing_artboards = app.session.tool_id() == "artboard";
-    let label = match (&first, n_sel) {
-        _ if editing_artboards => tl!("Artboard").to_string(),
-        (None, _) => tl!("Document").to_string(),
-        (_, n) if n > 1 => crate::i18n::tn(n as u64, "{n} Object", "{n} Objects"),
-        (Some(n), _) if crate::panels::image_trace::is_trace(n) => tl!("Image Tracing").to_string(),
-        (Some(n), _) => tl!(n.kind_label()).to_string(),
-    };
-    ui.label(egui::RichText::new(label).size(11.5).color(t.text_dim));
-    ui.add_space(4.0);
-    if editing_artboards {
-        artboard_sections(app, ui);
-        return;
+    // Ruler guides selected on their own (a click on one): their position.
+    let guides = super::transform::selected_guides(app);
+    if editing_artboards || (first.is_none() && guides.is_some()) {
+        close_paint_popovers(app, ui);
     }
-    if first.is_none() {
-        document_sections(app, ui);
-        return;
+    let header = heading(first.as_deref(), n_sel, editing_artboards, guides.is_some());
+    let content = content_key(app);
+    if app
+        .ui
+        .properties_panel
+        .focus_selection
+        .as_ref()
+        .is_some_and(|target| target.content != content || app.session.active().is_none_or(|st| st.selection != target.selection))
+    {
+        app.ui.properties_panel.focus_selection = None;
     }
-    transform_section(app, ui);
-    divider(ui);
-    // The Gradient tool: the gradient's type and, for a freeform one, how clicks add points (#921).
-    if app.session.tool_id() == "gradient" {
-        section_header(ui, tl!("Gradient"));
-        super::gradient::type_row(app, ui);
-        super::gradient::draw_radios(app, ui);
-        divider(ui);
-    }
-    let is_image = n_sel == 1 && matches!(first.as_ref().map(|n| &n.kind), Some(NodeKind::Image(_)));
-    if is_image {
-        image_section(app, ui);
-        divider(ui);
-    }
-    if let Some((preset, view)) = crate::panels::image_trace::selected_trace(app) {
-        trace_section(app, ui, &preset, view);
-        divider(ui);
-    }
-    if matches!(first.as_ref().map(|n| &n.kind), Some(NodeKind::Text(_))) {
-        type_sections(app, ui);
-        divider(ui);
-    }
-    appearance_section(app, ui);
-    divider(ui);
-    section_header(ui, tl!("Align"));
-    ui.horizontal(|ui| {
-        super::align::align_buttons(app, ui, 26.0);
-        // The rest (Distribute Objects, Distribute Spacing, Align To) is the Align panel's.
-        if widgets::icon_button(ui, "ellipsis", tl!("More Align options"), false, 26.0).clicked() {
-            app.ui.open_panel = Some("align".into());
-        }
-    });
-    if n_sel > 1 {
-        divider(ui);
-        section_header(ui, tl!("Pathfinder"));
-        ui.horizontal(|ui| {
-            for (icon, tip, op) in [
-                ("squares-unite", tl!("Unite"), "unite"),
-                ("squares-subtract", tl!("Minus Front"), "minusFront"),
-                ("squares-intersect", tl!("Intersect"), "intersect"),
-                ("squares-exclude", tl!("Exclude"), "exclude"),
-            ] {
-                if widgets::icon_button(ui, icon, tip, false, 28.0).clicked() {
-                    app.run(&format!("object.pathfinder.{op}"), json!({})).ok();
-                }
-            }
-            if widgets::icon_button(ui, "ellipsis", tl!("More Pathfinder options"), false, 28.0).clicked() {
-                app.ui.open_panel = Some("pathfinder".into());
-            }
-        });
-    }
-    if anchors != crate::chrome::AnchorControls::None {
-        divider(ui);
-        section_header(ui, tl!("Anchor Point"));
-        crate::chrome::anchor_buttons(app, ui, anchors);
-    }
-    divider(ui);
-    section_header(ui, tl!("Quick Actions"));
-    let is_group = matches!(first.as_ref().map(|n| &n.kind), Some(NodeKind::Group { .. }));
-    let is_live = matches!(first.as_ref().map(|n| &n.kind), Some(NodeKind::Path { live: Some(l), .. }) if !matches!(l, LiveShape::Path { .. }));
-    let mut actions: Vec<(&str, &str)> = vec![];
-    if n_sel > 1 {
-        actions.push((tl!("Group"), "object.group"));
-        actions.push((tl!("Make Clipping Mask"), "object.clippingMask.make"));
-    }
-    if is_group {
-        actions.push((tl!("Ungroup"), "object.ungroup"));
-        actions.push((tl!("Isolate Group"), "object.isolate"));
-    }
-    if is_live {
-        actions.push((tl!("Expand Shape"), "object.expandShape"));
-    }
-    if multi_color(app, ui.ctx()) {
-        actions.push((tl!("Recolor"), "ui.recolorDialog"));
-    }
-    if is_image {
-        crate::panels::image_trace::trace_button(app, ui, ui.available_width());
-        actions.push((tl!("Crop Image"), "ui.cropImage"));
-        actions.push((tl!("Mask"), "object.maskImage"));
-    }
-    actions.push((tl!("Offset Path"), "object.path.offsetPath"));
-    actions.push((tl!("Simplify"), "object.path.simplify"));
-    actions.push((tl!("Arrange: Bring to Front"), "object.arrange.bringToFront"));
-    actions.push((tl!("Lock"), "object.lock"));
-    let w = (ui.available_width() - 6.0) / 2.0;
-    for pair in actions.chunks(2) {
-        ui.horizontal(|ui| {
-            for (label, id) in pair {
-                if widgets::flat_button(ui, label, w).clicked() {
-                    crate::menus::invoke(app, id, json!({}));
-                }
-            }
-        });
-    }
-}
-
-/// The one selected image: its file (or Embedded), colour mode and resolution, and the Links
-/// panel's actions for it.
-fn image_section(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let t = Tokens::get(ui.ctx());
-    let Some(i) = crate::place::selected_image_info(app) else { return };
-    let (name, details) = crate::place::image_summary(i);
-    let (Some(id), linked) = (i["id"].as_u64(), i["linked"] == true) else { return };
-    section_header(ui, if linked { tl!("Linked File") } else { tl!("Embedded Image") });
-    ui.add(egui::Label::new(egui::RichText::new(&name).size(12.0).color(t.text_strong)).truncate());
-    dim_label(ui, &details);
-    ui.add_space(4.0);
-    let w = (ui.available_width() - 6.0) / 2.0;
-    let links = crate::panels::links::ID;
-    ui.horizontal(|ui| crate::place::link_buttons(app, ui, id, linked, &name, Some(w)));
-    ui.horizontal(|ui| {
-        if app.services.pick_open.is_some() && widgets::flat_button(ui, tl!("Relink…"), w).clicked() {
-            crate::panels::links::relink(app, vec![id]);
-        }
-        if widgets::flat_button(ui, tl!("Links"), w).clicked() {
-            app.ui.open_panel = Some(links.into());
-        }
-    });
-}
-
-/// The one selected Image Trace object: its preset (choosing another traces it again with that
-/// one), view, Expand and Release.
-fn trace_section(app: &mut VectorcraftApp, ui: &mut Ui, preset: &str, view: vectorcraft_doc::TraceView) {
-    section_header(ui, tl!("Image Trace"));
-    ui.horizontal(|ui| {
-        dim_label(ui, tl!("Preset:"));
-        crate::panels::image_trace::preset_dropdown(app, ui, preset, ui.available_width());
-    });
-    ui.horizontal(|ui| crate::panels::image_trace::view_row(app, ui, view, ui.available_width()));
-    let w = (ui.available_width() - 6.0) / 2.0;
-    ui.horizontal(|ui| {
-        for (label, id) in [(tl!("Expand"), "imageTrace.expand"), (tl!("Release"), "imageTrace.release")] {
-            if widgets::flat_button(ui, label, w).clicked() {
-                app.run(id, json!({})).ok();
-            }
-        }
-    });
-}
-
-/// Whether the selection uses more than one colour (`recolor.colors`), which offers the Recolor
-/// quick action; cached per document revision.
-fn multi_color(app: &mut VectorcraftApp, ctx: &egui::Context) -> bool {
-    let Some(st) = app.session.active() else { return false };
-    let key = (st.uid, st.revision);
-    match pstate::<Option<((u64, u64), bool)>>(ctx, "props-multi-color") {
-        Some((k, multi)) if k == key => multi,
-        _ => {
-            let r = app.session.execute("recolor.colors", &json!({})).unwrap_or_default();
-            let multi = r["colors"].as_array().is_some_and(|c| c.len() > 1);
-            set_pstate(ctx, "props-multi-color", Some((key, multi)));
-            multi
-        }
-    }
-}
-
-/// Edit Artboards (the Artboard tool): the active artboard's name, position and size, its preset and
-/// orientation (#671) (with Scale Artwork with Artboard on, a new size scales its art, #602), Move
-/// and Scale Artwork with Artboard, New Artboard and Delete Artboard, and Quick Actions: Rearrange All (#681) and
-/// Exit back to the Selection tool (#530).
-fn artboard_sections(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let units = app.session.general_unit();
-    let n = app.session.active().map_or(0, |d| d.doc.artboards.len());
-    let i = super::artboards::selected(app, n);
-    let scale_art = super::artboards::scale_art(app);
-    let move_art = super::artboards::move_art(app);
-    if let Some(ab) = app.session.active().and_then(|d| d.doc.artboards.get(i)).cloned() {
-        // Its name as it is (names are never translated).
-        ui.label(egui::RichText::new(&ab.name).size(13.0).color(Tokens::get(ui.ctx()).text));
-        let fw = super::field_width(ui);
-        egui::Grid::new("ab-grid").num_columns(4).spacing([4.0, 6.0]).min_col_width(0.0).show(ui, |ui| {
-            let r = ab.rect;
-            for (row, [(l1, k1, v1), (l2, k2, v2)]) in
-                [[("X:", "x", r.x0), ("W:", "width", r.width())], [("Y:", "y", r.y0), ("H:", "height", r.height())]].into_iter().enumerate()
-            {
-                for (label, key, v) in [(l1, k1, v1), (l2, k2, v2)] {
-                    dim_label(ui, label);
-                    if let Some(v) = widgets::num_field(ui, ("ab", key, row), Some(v), units, fw) {
-                        app.run("artboard.setProps", json!({"index": i, key: v, "scaleArt": scale_art, "moveArt": move_art})).ok();
+    let revision = app.session.active().map(|st| (st.uid, st.revision));
+    let prefs = &app.session.prefs;
+    let measured = (content, crate::icons::ToolIcons::of(prefs), prefs.hide_properties_snap_options);
+    let content_changed = app.ui.properties_panel.measured.replace(measured) != Some(measured);
+    let edited = std::mem::replace(&mut app.ui.properties_panel.revision, revision) != revision;
+    // A drag on the canvas, or a scrubbed field, moves the revision on every pointer move without changing which
+    // sections show: the sections are measured again for an edit once the drag ends, not on each move. The edit stays
+    // pending until then, also when the release itself does not move the revision.
+    let dragging = app.session.active().is_some_and(|st| st.interaction.is_some() || st.undo_group.is_some());
+    let pending = app.ui.properties_panel.measure_pending || edited;
+    let changed = content_changed || (pending && !dragging);
+    app.ui.properties_panel.measure_pending = pending && !changed;
+    let mut sections = |ui: &mut Ui, _: &mut BodyCx<'_>| {
+        // The reference panel's labels end in a colon beside fields that keep their own width.
+        Stack::new().fill_width().labels(LabelScheme::Form).show(ui, |ui, _| {
+            if editing_artboards {
+                artboard_sections::artboard_sections(app, ui);
+            } else if first.is_none() {
+                match guides {
+                    Some(guides) => transform_section::guide_sections(app, ui, guides),
+                    None => {
+                        if tool_section::eligible(app) {
+                            tool_section::tool_section(app, ui);
+                        }
+                        document_sections::document_sections(app, ui);
                     }
                 }
-                ui.end_row();
+            } else {
+                body(app, ui, first.as_deref(), n_sel, anchors);
             }
         });
-        artboard_size_row(app, ui, i, ab.rect.width(), ab.rect.height());
-        ui.add_space(2.0);
-        super::artboards::art_options(app, ui);
-    }
-    ui.add_space(4.0);
-    let w = (ui.available_width() - 6.0) / 2.0;
-    ui.horizontal(|ui| {
-        if widgets::flat_button(ui, tl!("New Artboard"), w).clicked() && app.run("artboard.new", json!({})).is_ok() {
-            super::artboards::select(app, n);
-        }
-        if ui.add_enabled_ui(n > 1, |ui| widgets::flat_button(ui, tl!("Delete Artboard"), w)).inner.clicked() {
-            app.run("artboard.delete", json!({"index": i})).ok();
-        }
-    });
-    divider(ui);
-    section_header(ui, tl!("Quick Actions"));
-    ui.horizontal(|ui| {
-        rearrange_button(app, ui, n, w);
-        if widgets::flat_button(ui, tl!("Exit"), w).clicked() {
-            app.select_tool("selection");
-        }
-    });
-}
-
-/// Rearrange All (#681): opens Rearrange All Artboards; disabled with fewer than two artboards.
-fn rearrange_button(app: &mut VectorcraftApp, ui: &mut Ui, artboards: usize, w: f32) {
-    if ui.add_enabled_ui(artboards > 1, |ui| widgets::flat_button(ui, tl!("Rearrange All"), w)).inner.clicked() {
-        super::artboards::open_rearrange(app);
-    }
-}
-
-/// Artboard `i`'s size preset (New Document's saved and built-in presets, by category, either way
-/// round; Custom when its `w` × `h` points match none) and its orientation. A preset sizes it in its
-/// current orientation; the other orientation swaps its width and height. Its top-left corner stays
-/// put either way.
-fn artboard_size_row(app: &mut VectorcraftApp, ui: &mut Ui, i: usize, w: f64, h: f64) {
-    let landscape = w > h;
-    // A preset `pw` × `ph` turned to the artboard's orientation.
-    let turned = |pw: f64, ph: f64| if (pw > ph) == landscape || pw == ph { (pw, ph) } else { (ph, pw) };
-    let same = |s: &newdoc::DocSettings| {
-        let (pw, ph) = turned(s.width, s.height);
-        (pw - w).abs() < 0.01 && (ph - h).abs() < 0.01
     };
-    // Recent holds documents made, not presets.
-    let cats: Vec<(&str, Vec<newdoc::DocSettings>)> = newdoc::category_names()
-        .filter(|c| !c.eq_ignore_ascii_case("Recent"))
-        .filter_map(|c| Some((c, newdoc::category(&app.session, c)?)))
-        .filter(|(_, l)| !l.is_empty())
-        .collect();
-    let current = cats.iter().flat_map(|(_, l)| l).find(|s| same(s)).map_or(tl!("Custom"), |s| crate::dialogs::preset_name(&s.name)).to_string();
-    let mut size = None;
-    ui.horizontal(|ui| {
-        dim_label(ui, tl!("Preset:"));
-        size = widgets::combo(ui, "ab-preset", &current, 140.0, false, |ui| {
-            let mut chosen = None;
-            for (cat, list) in &cats {
-                ui.menu_button(tl!(cat), |ui| {
-                    widgets::menu_scroll(ui, |ui| {
-                        for s in list {
-                            if widgets::menu_item_name(ui, crate::dialogs::preset_name(&s.name), true, same(s)) {
-                                chosen = Some(turned(s.width, s.height));
-                            }
-                        }
-                    });
-                });
-            }
-            chosen
-        });
-        ui.spacing_mut().item_spacing.x = 2.0;
-        for (is_landscape, tip) in [(false, tl!("Portrait")), (true, tl!("Landscape"))] {
-            if widgets::orientation_button(ui, is_landscape, landscape == is_landscape, tip) && landscape != is_landscape {
-                size = Some((h, w));
-            }
-        }
-    });
-    if let Some((width, height)) = size {
-        let scale_art = super::artboards::scale_art(app);
-        app.run("artboard.setProps", json!({"index": i, "width": width, "height": height, "scaleArt": scale_art})).ok();
+    // The panel `Inspector::show` makes, shown here so that new sections are measured before they are placed and the
+    // frame is not discarded and drawn again.
+    let mut panel = Panel::new(header).titled().strength(HeaderStrength::Quiet).labels(LabelScheme::Inspector).pad(Pad::None);
+    panel = panel.id_salt(egui::IdSalt::new(key));
+    if changed {
+        #[cfg(test)]
+        SECTION_MEASURES.with(|n| n.set(n.get() + 1));
+        let _ = panel.measure_in(ui, Proposal::Size(ui.available_size()), &mut sections);
     }
+    panel.show(ui, sections);
 }
 
-fn document_sections(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let units = app.session.general_unit();
-    section_header(ui, tl!("Document"));
-    ui.horizontal(|ui| {
-        dim_label(ui, tl!("Units"));
-        let labels: Vec<&str> = Unit::ALL.iter().map(|u| u.label()).collect();
-        if let Some(i) = widgets::dropdown(ui, "units", units.label(), &labels, 140.0) {
-            app.run("document.setUnits", json!({"units": labels[i]})).ok();
-        }
-    });
-    let w = (ui.available_width() - 6.0) / 2.0;
-    ui.horizontal(|ui| {
-        if widgets::flat_button(ui, tl!("Document Setup"), w).clicked() {
-            app.run("file.documentSetup", json!({})).ok();
-        }
-        if widgets::flat_button(ui, tl!("Edit Artboards"), w).clicked() {
-            app.select_tool("artboard");
-        }
-    });
-    let artboards = app.session.active().map_or(0, |d| d.doc.artboards.len());
-    if artboards > 1 {
-        rearrange_button(app, ui, artboards, w);
-    }
-    divider(ui);
-    section_header(ui, tl!("Appearance"));
-    fill_stroke_rows(app, ui);
-    divider(ui);
-    section_header(ui, tl!("Rulers & Grids"));
-    ui.horizontal(|ui| {
-        let v = app.ui.view.clone();
-        if widgets::icon_button(ui, "ruler", tl!("Show Rulers (⌘R)"), v.rulers, 26.0).clicked() {
-            app.run("view.rulers", json!({})).ok();
-        }
-        if widgets::icon_button(ui, "grid-3x3", tl!("Show Grid (⌘')"), v.grid, 26.0).clicked() {
-            app.run("view.grid", json!({})).ok();
-        }
-        let transparency_grid = app.session.active().is_some_and(|d| d.transparency_grid);
-        if widgets::icon_button(ui, "square-dashed", tl!("Show Transparency Grid"), transparency_grid, 26.0).clicked() {
-            app.run("view.transparencyGrid", json!({})).ok();
-        }
-    });
-    divider(ui);
-    section_header(ui, tl!("Guides"));
-    ui.horizontal(|ui| {
-        let v = app.ui.view.clone();
-        if widgets::icon_button(ui, "layout-grid", tl!("Show Guides"), v.guides, 26.0).clicked() {
-            app.run("view.guides", json!({})).ok();
-        }
-        if widgets::icon_button(ui, "sparkles", tl!("Smart Guides (⌘U)"), v.smart_guides, 26.0).clicked() {
-            app.run("view.smartGuides", json!({})).ok();
-        }
-    });
-    divider(ui);
-    section_header(ui, tl!("Snap Options"));
-    let mut sp = app.ui.view.snap_to_point;
-    if ui.checkbox(&mut sp, tl!("Snap to Point")).changed() {
-        app.ui.view.snap_to_point = sp;
-    }
-    let mut sg = app.ui.view.snap_to_grid;
-    if ui.checkbox(&mut sg, tl!("Snap to Grid")).changed() {
-        app.ui.view.snap_to_grid = sg;
-    }
-    divider(ui);
-    section_header(ui, tl!("Preferences"));
-    let fw = super::field_width(ui);
-    ui.horizontal(|ui| {
-        dim_label(ui, tl!("Keyboard Increment"));
-        if let Some(v) = widgets::num_field(ui, "kbinc", Some(app.session.prefs.keyboard_increment), units, fw) {
-            app.session.prefs.keyboard_increment = v.max(0.001);
-        }
-    });
-    let mut ss = app.session.prefs.scale_strokes;
-    if ui.checkbox(&mut ss, tl!("Scale Strokes & Effects")).changed() {
-        super::transform::set_pref(app, "scaleStrokes", ss);
-    }
-    divider(ui);
-    section_header(ui, tl!("Quick Actions"));
-    let w = (ui.available_width() - 6.0) / 2.0;
-    ui.horizontal(|ui| {
-        if widgets::flat_button(ui, tl!("Document Setup"), w).clicked() {
-            app.run("file.documentSetup", json!({})).ok();
-        }
-        if widgets::flat_button(ui, tl!("Preferences"), w).clicked() {
-            app.run("edit.preferences", json!({})).ok();
-        }
-    });
-}
-
-pub fn transform_section(app: &mut VectorcraftApp, ui: &mut Ui) {
-    if app.session.active().is_none() {
+/// Drop only the Properties paint popovers when their anchor rows disappear.
+fn close_paint_popovers(app: &mut VectorcraftApp, ui: &Ui) {
+    if ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx()) {
         return;
     }
-    let units = app.session.general_unit();
-    // The bounding box, rotated with rotated objects (as in the Transform panel).
-    let Some(bx) = app.selection_box() else {
-        dim_label(ui, tl!("No Selection"));
-        return;
-    };
-    let b = bx.rect;
-    let refi: usize = ui.data(|d| d.get_temp(egui::Id::new("refpt"))).unwrap_or(4);
-    let rp = bx.reference_point(refi);
-    section_header(ui, tl!("Transform"));
-    let fw = super::field_width(ui);
-    ui.horizontal(|ui| {
-        if let Some(i) = widgets::reference_point(ui, refi) {
-            ui.data_mut(|d| d.insert_temp(egui::Id::new("refpt"), i));
+    super::close_properties_paint_popover(app);
+    app.ui.properties_panel.stroke_popover_open = false;
+}
+
+/// What the sections show besides the document's revision: the document, the selection, the tool and isolation mode.
+fn content_key(app: &VectorcraftApp) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    app.session.tool_id().hash(&mut h);
+    if let Some(st) = app.session.active() {
+        let selection = &st.selection;
+        (st.uid, st.isolation, &selection.objects, selection.key, selection.target, &selection.slices).hash(&mut h);
+        for (id, anchors) in &selection.anchors {
+            (id, anchors.len()).hash(&mut h);
         }
-        ui.add_space(6.0);
-        let link = app.session.prefs.constrain_proportions;
-        egui::Grid::new("xf-grid").num_columns(4).spacing([4.0, 6.0]).min_col_width(0.0).show(ui, |ui| {
-            dim_label(ui, "X:");
-            if let Some(v) = widgets::num_field(ui, "tx", Some(rp.x), units, fw) {
-                app.run("object.setBounds", json!({"x": v, "reference": refi})).ok();
-            }
-            dim_label(ui, "W:");
-            if let Some(v) = widgets::num_field(ui, "tw", Some(b.width()), units, fw) {
-                app.run("object.setBounds", json!({"width": v, "reference": refi, "proportional": link})).ok();
-            }
-            ui.end_row();
-            dim_label(ui, "Y:");
-            if let Some(v) = widgets::num_field(ui, "ty", Some(rp.y), units, fw) {
-                app.run("object.setBounds", json!({"y": v, "reference": refi})).ok();
-            }
-            dim_label(ui, "H:");
-            if let Some(v) = widgets::num_field(ui, "th", Some(b.height()), units, fw) {
-                app.run("object.setBounds", json!({"height": v, "reference": refi, "proportional": link})).ok();
-            }
-            ui.end_row();
-        });
-        super::transform::constrain_link(app, ui);
-    });
-    let fw = super::field_width(ui);
-    ui.horizontal(|ui| {
-        let icon = icons::icon(ui, "rotate-ccw", 16.0, Tokens::get(ui.ctx()).icon);
-        crate::scrub::note_label(ui, icon.rect);
-        // The bounding box's angle: a new value turns the selection to it.
-        if let Some(a) = widgets::plain_field(ui, "rot", bx.angle, "°", 2, fw) {
-            app.run("object.rotate", json!({"angle": a, "absolute": true})).ok();
+        for (id, segments) in &selection.segments {
+            (id, segments.len()).hash(&mut h);
         }
-        ui.add_space(10.0);
-        // Lucide's flip icons are named for their mirror line: flip-vertical-2 draws a vertical
-        // line (the left-right flip), flip-horizontal-2 a horizontal one (top-bottom).
-        if widgets::icon_button(ui, "flip-vertical-2", tl!("Flip Along Horizontal Axis"), false, 24.0).clicked() {
-            app.run("object.reflect", json!({"axis": "vertical"})).ok();
-        }
-        if widgets::icon_button(ui, "flip-horizontal-2", tl!("Flip Along Vertical Axis"), false, 24.0).clicked() {
-            app.run("object.reflect", json!({"axis": "horizontal"})).ok();
-        }
-        // More Options: the Transform panel's Scale Corners and Scale Strokes & Effects, open
-        // while they are toggled.
-        let more = widgets::icon_button(ui, "ellipsis", tl!("More Options"), false, 24.0);
-        egui::Popup::menu(&more).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-            let (sc, ss) = (app.session.prefs.scale_corners, app.session.prefs.scale_strokes);
-            if widgets::check(ui, tl!("Scale Corners"), sc, true) {
-                super::transform::set_pref(app, "scaleCorners", !sc);
-            }
-            if widgets::check(ui, tl!("Scale Strokes & Effects"), ss, true) {
-                super::transform::set_pref(app, "scaleStrokes", !ss);
-            }
-        });
-    });
-    // Live shape properties.
-    if let Some(n) = first_selected(app)
-        && let NodeKind::Path { live: Some(live), .. } = &n.kind
+    }
+    h.finish()
+}
+
+/// The document's uid: production's field ids do not change with the selection, so neither does the key and the
+/// scroll position stays.
+fn target_key(app: &VectorcraftApp) -> Option<u64> {
+    app.session.active().map(|st| st.uid)
+}
+
+/// The sections of a selection, in the reference order.
+fn body(app: &mut VectorcraftApp, ui: &mut Ui, first: Option<&Node>, n_sel: usize, anchors: crate::chrome::AnchorControls) {
+    let kind = first.map(|n| &n.kind);
+    if n_sel == 1
+        && let Some(NodeKind::Group { clip: true, children }) = kind
     {
-        match live {
-            vectorcraft_doc::LiveShape::Rectangle { .. } => corner_radius_row(app, ui, &n, "radius"),
-            vectorcraft_doc::LiveShape::Polygon { .. } => super::transform::polygon_rows(app, ui, &n, live, "props-polygon"),
-            vectorcraft_doc::LiveShape::Ellipse { pie, .. } => super::transform::pie_rows(app, ui, *pie, "props-pie"),
-            _ => {}
-        }
-    }
-}
-
-fn appearance_section(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let Some(n) = first_selected(app) else { return };
-    section_header(ui, tl!("Appearance"));
-    fill_stroke_rows(app, ui);
-    let fw = super::field_width(ui);
-    ui.horizontal(|ui| {
-        widgets::field_label(ui, egui::RichText::new(tl!("Opacity")).size(12.0));
-        ui.add_space(8.0);
-        if let Some(o) = widgets::plain_field(ui, "ap-op", n.opacity as f64 * 100.0, "%", 0, fw) {
-            app.run("object.setProps", json!({"opacity": o.clamp(0.0, 100.0)})).ok();
-        }
-        if widgets::icon_button(ui, "ellipsis", tl!("Transparency"), false, 22.0).clicked() {
-            app.ui.open_panel = Some("transparency".into());
-        }
-    });
-    ui.horizontal(|ui| {
-        // The fx button opens the effect menu, as the Appearance panel's does.
-        let r = widgets::flat_button(ui, "fx", 34.0).on_hover_text(tl!("Add New Effect"));
-        egui::Popup::menu(&r).show(|ui| super::appearance::fx_menu(app, ui));
-        if widgets::icon_button(ui, "ellipsis", tl!("Appearance panel"), false, 22.0).clicked() {
-            app.ui.open_panel = Some("appearance".into());
-        }
-    });
-}
-
-/// The Fill and Stroke rows, with the Control bar's widgets: the chips (a click opens the
-/// swatches, Shift-click the mixer), the Stroke link that opens the Stroke panel as a popover
-/// and the weight spinner with its presets. With nothing selected they set up the next object.
-fn fill_stroke_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let t = Tokens::get(ui.ctx());
-    let weight = super::stroke::shown_weight(app, super::current_stroke(app).as_ref(), &super::stroke_mixed(app, ui.ctx()));
-    let fw = super::field_width(ui);
-    ui.horizontal(|ui| {
-        super::paint_chip(app, ui, false, 22.0, true);
-        ui.label(egui::RichText::new(tl!("Fill")).size(12.0).color(t.text));
-    });
-    ui.horizontal(|ui| {
-        super::paint_chip(app, ui, true, 22.0, true);
-        super::stroke::link(app, ui, tl!("Stroke"));
-        ui.add_space(8.0);
-        super::stroke::weight_field(app, ui, "ap-w", weight, fw);
-    });
-}
-
-pub fn type_sections(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let Some(n) = first_selected(app) else {
-        dim_label(ui, tl!("Select a text object"));
-        return;
-    };
-    let NodeKind::Text(tx) = &n.kind else {
-        dim_label(ui, tl!("Select a text object"));
-        return;
-    };
-    let s = tx.first_style();
-    section_header(ui, tl!("Character"));
-    // The font, Font Size, Leading, Kerning and Tracking as in the Character panel.
-    let w = ui.available_width();
-    super::character::font_pickers(app, ui, &s, ("font", "font-style"), (w - 4.0, w - 4.0));
-    super::character::metrics_grid(app, ui, "props-char", &s, w, false);
-    section_header(ui, tl!("Paragraph"));
-    // As in the Paragraph panel: the seven alignments and Hyphenate (#775); the rest is there.
-    if let Some((_, para)) = super::character::text_style(app) {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 3.0;
-            super::paragraph::alignment_buttons(app, ui, &para, 24.0);
-            if widgets::icon_button(ui, "ellipsis", tl!("More Paragraph options"), false, 24.0).clicked() {
-                app.ui.open_panel = Some("paragraph".into());
+        let has_contents = children.len() > 1;
+        Grid::new(&HALVES).show(ui, |ui, _| {
+            Button::command("object.clippingMask.editMask").label(tl!("Edit Clipping Path")).show(ui);
+            if has_contents {
+                Button::command("object.clippingMask.editContents").label(tl!("Edit Contents")).show(ui);
             }
         });
-        super::paragraph::hyphenate_check(app, ui, &para);
     }
+    selection_sections::transform(app, ui);
+    // The Gradient tool: the gradient's type and, for a freeform one, how clicks add points (#921).
+    if app.session.tool_id() == "gradient" {
+        section(tl!("Gradient")).show(ui, |ui, _| {
+            super::gradient::type_row(app, ui);
+            super::gradient::draw_radios(app, ui);
+        });
+    }
+    let is_image = n_sel == 1 && matches!(kind, Some(NodeKind::Image(_)));
+    if is_image || (n_sel == 1 && matches!(kind, Some(NodeKind::PlacedDocument(_)))) {
+        object_sections::image_section(app, ui);
+    }
+    if let Some((preset, view)) = crate::panels::image_trace::selected_trace(app) {
+        object_sections::trace_section(app, ui, &preset, view);
+    }
+    if let Some(oop) = object_sections::selected_objects_on_path(app) {
+        object_sections::objects_on_path_section(app, ui, &oop);
+    }
+    graph::section(app, ui);
+    if matches!(kind, Some(NodeKind::Text(_))) {
+        type_sections(app, ui);
+    }
+    if crate::dialogs::dimension::selected(app).is_some() {
+        crate::dialogs::dimension::properties_section(app, ui);
+    }
+    appearance_section::appearance_section(app, ui);
+    selection_sections::align(app, ui);
+    if n_sel > 1 {
+        selection_sections::pathfinder(app, ui);
+    }
+    if anchors != crate::chrome::AnchorControls::None {
+        section(tl!("Anchor Point")).show(ui, |ui, _| crate::chrome::anchor_buttons(app, ui, anchors));
+    }
+    selection_sections::quick_actions(app, ui, is_image);
+}
+
+/// The Pathfinder section, shown for two or more selected objects. Its Shape Mode buttons are the
+/// Pathfinder panel's: Alt read from the click, the Compound Shapes setting and selected
+/// compound-shape members work here too, and the buttons show the selected members' mode (#6333).
+pub(crate) fn pathfinder_section(app: &mut VectorcraftApp, ui: &mut Ui) {
+    section(tl!("Pathfinder")).show(ui, |ui, _| {
+        Row::new().show(ui, |ui, _| {
+            super::pathfinder::shape_mode_buttons(app, ui, ["squares-unite", "squares-subtract", "squares-intersect", "squares-exclude"]);
+            more_options(ui, "pathfinder", tl!("More Pathfinder options"));
+        });
+    });
+}
+
+fn quick_action_buttons(app: &mut VectorcraftApp, ui: &mut Ui) {
+    // Several images and nothing else: Embed and Unembed… for them, first.
+    let images = crate::place::SeveralImages::selected(app);
+    let actions = shown_quick_actions(app);
+    crate::custom_toolbars::icons::register_for(actions.iter().map(|action| action.id.as_str()).chain(["object.path.outlineStroke", "links.embed"]));
+    let rtl = app.ui_direction().is_rtl();
+    let tools = crate::icons::ToolIcons::of(&app.session.prefs);
+    let mut unite = None;
+    Row::new().wrap(true).show(ui, |ui, _| {
+        if let Some(images) = &images {
+            for action in images.shown(app) {
+                let icon = match action {
+                    crate::place::LinkAction::Embed => "dc-embed-link",
+                    crate::place::LinkAction::Unembed => "link",
+                    crate::place::LinkAction::EditOriginal => "external-link",
+                };
+                if Button::new(action.label()).icon(IconId::new(icon)).show(ui).clicked() {
+                    images.run(app, action);
+                }
+            }
+        }
+        for (i, action) in actions.iter().enumerate() {
+            unite = unite.or(quick_actions::button(ui, action, (i, actions.len()), rtl, tools));
+        }
+        unite = unite.or(quick_actions::more_button(app, ui, &actions));
+    });
+    // Unite is the Pathfinder panel's Shape Mode: Alt, read from the click, and the Compound Shapes setting make a
+    // compound shape, and selected compound-shape members take the mode (#6333).
+    if let Some(alt) = unite {
+        let members = !vectorcraft_engine::cmd::selected_member_modes(&app.session).is_empty();
+        super::pathfinder::shape_mode(app, "unite", vectorcraft_doc::ShapeMode::Add, members, alt);
+    }
+}
+
+/// Refresh inputs for the action definitions. The dock compares what's shown after this refresh.
+/// The default actions read the selection and never lay type out, so the fonts are left out: they change while the
+/// installed ones are scanned and when one is loaded.
+fn quick_actions_key(app: &VectorcraftApp) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    crate::icons::ToolIcons::of(&app.session.prefs).hash(&mut h);
+    app.session.tool_id().hash(&mut h);
+    app.session.tool_wants_text().hash(&mut h);
+    app.session.tool_composing().hash(&mut h);
+    app.session.active().map(|st| (st.uid, st.reverts, st.revision, st.isolation)).hash(&mut h);
+    if let Some(ctx) = &app.ui_ctx {
+        crate::dock::inputs::selection(app, ctx).hash(&mut h);
+    }
+    crate::i18n::current().code().hash(&mut h);
+    app.any_dialog_open().hash(&mut h);
+    if app.ui.quick_actions.is_empty() {
+        // These checks can change whether a default is listed. Their published values
+        // avoid reclassifying the selected artwork after unrelated shell commands.
+        for id in [
+            "object.repeat.options",
+            "type.createOutlines",
+            "ui.retype",
+            "type.retype",
+            "object.lock",
+            "object.isolate",
+            "object.clippingMask.make",
+            "object.path.offsetPath",
+            "object.path.simplify",
+            "object.arrange.bringToFront",
+            "object.group",
+            "object.ungroup",
+        ] {
+            app.menus.states.get(&CommandRef::new(id)).map(|state| state.is_enabled()).hash(&mut h);
+        }
+    } else {
+        // Arranged menu items may have dynamic labels and additional selection requirements.
+        crate::menus::model::state_key(app, None).hash(&mut h);
+        if let Some(ctx) = &app.ui_ctx {
+            crate::dock::inputs::text_context(app, ctx).hash(&mut h);
+        } else {
+            super::character::text_editing(app).hash(&mut h);
+        }
+        app.ui.quick_actions.hash(&mut h);
+    }
+    app.session.prefs.ungroup_keeps_clipping_masks.hash(&mut h);
+    h.finish()
 }
 
 #[cfg(test)]
-mod tests {
-    use egui::{Event, PointerButton, Pos2, Rect, vec2};
-    use vectorcraft_engine::Session;
+thread_local! {
+    /// How many times this thread has listed the Quick Actions.
+    pub(crate) static QUICK_ACTION_LISTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many times this thread has measured the panel's sections before showing them.
+    pub(crate) static SECTION_MEASURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
-    use super::*;
-
-    /// One frame of the panel with `events` → the texts painted, with their rects.
-    fn frame(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<Event>) -> Vec<(String, Rect)> {
-        panel_frame(app, ctx, events, show)
-    }
-
-    fn panel_frame(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<Event>, draw: fn(&mut VectorcraftApp, &mut Ui)) -> Vec<(String, Rect)> {
-        let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(300.0, 700.0))), events, ..Default::default() };
-        let mut out = ctx.run_ui(raw, |ui| draw(app, ui));
-        out.textures_delta.clear();
-        out.shapes
-            .iter()
-            .filter_map(|s| {
-                if let egui::Shape::Text(t) = &s.shape {
-                    Some((t.galley.text().to_string(), Rect::from_min_size(t.pos, t.galley.size())))
-                } else {
-                    None
-                }
-            })
-            .collect()
-    }
-
-    fn click(app: &mut VectorcraftApp, ctx: &egui::Context, texts: &[(String, Rect)], label: &str) {
-        let at = texts.iter().find(|(t, _)| t == label).map(|(_, r)| r.center()).unwrap_or_else(|| panic!("no {label:?} in {texts:?}"));
-        let b = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() };
-        frame(app, ctx, vec![Event::PointerMoved(at), b(true)]);
-        frame(app, ctx, vec![b(false)]);
-    }
-
-    /// #921: with the Gradient tool, a Gradient section: the type, and for a freeform gradient
-    /// Draw as Points or Lines radio buttons.
-    #[test]
-    fn the_gradient_tool_shows_the_gradient_type_and_draw() {
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
-        let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap()["id"].as_u64().unwrap();
-        app.run("paint.setFill", json!({"gradient": {}})).unwrap();
-        let ctx = egui::Context::default();
-        let has = |texts: &[(String, Rect)], s: &str| texts.iter().any(|(t, _)| t == s);
-        let texts = frame(&mut app, &ctx, vec![]);
-        assert!(!has(&texts, "Gradient"), "only with the Gradient tool");
-        app.select_tool("gradient");
-        let texts = frame(&mut app, &ctx, vec![]);
-        assert!(has(&texts, "Gradient") && has(&texts, "Type:") && !has(&texts, "Draw:"), "{texts:?}");
-        app.run("paint.editGradient", json!({"kind": "freeform"})).unwrap();
-        frame(&mut app, &ctx, vec![]);
-        let texts = frame(&mut app, &ctx, vec![]);
-        assert!(has(&texts, "Draw:") && has(&texts, "Points") && has(&texts, "Lines"), "{texts:?}");
-        click(&mut app, &ctx, &texts, "Lines");
-        let fill = app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().appearance.fill_paint();
-        let vectorcraft_color::Paint::Gradient(g) = fill else { panic!("{fill:?}") };
-        assert_eq!(super::super::gradient::shown_points(&g).mode, vectorcraft_color::FreeformMode::Lines);
-    }
-
-    /// #696: the number fields are all as wide: the Transform fields, the rotation, the corner
-    /// radius, Opacity and the stroke weight.
-    #[test]
-    fn the_number_fields_are_all_as_wide() {
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
-        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
-        let ctx = egui::Context::default();
-        frame(&mut app, &ctx, vec![]);
-        let texts = frame(&mut app, &ctx, vec![]);
-        // The field each value is shown in: the narrowest widget around its text that isn't the
-        // text alone.
-        let field = |value: &str| {
-            let at = texts.iter().find(|(t, _)| t == value).map(|(_, r)| r.center()).unwrap_or_else(|| panic!("{value}: {texts:?}"));
-            ctx.viewport(|vp| {
-                vp.prev_pass
-                    .widgets
-                    .layers()
-                    .flat_map(|(_, w)| w.iter())
-                    .filter(|w| w.rect.contains(at) && w.rect.width() > 30.0 && w.rect.height() < 40.0)
-                    .map(|w| w.rect.width())
-                    .fold(f32::INFINITY, f32::min)
-            })
-        };
-        let widths = [field("35 pt"), field("0°"), field("0 pt"), field("100%")];
-        assert!(widths.iter().all(|w| (w - widths[0]).abs() < 1.0), "X, rotation, corner radius, opacity: {widths:?}");
-    }
-
-    /// The Transform section's More Options holds Scale Corners and Scale Strokes & Effects, and
-    /// stays open while they are toggled.
-    #[test]
-    fn transform_more_options_toggles_scale_corners_and_strokes() {
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
-        app.run("shape.rectangle", json!({"x": 10, "y": 20, "width": 30, "height": 40})).unwrap();
-        let ctx = egui::Context::default();
-        let has = |texts: &[(String, Rect)], s: &str| texts.iter().any(|(t, _)| t == s);
-        frame(&mut app, &ctx, vec![]);
-        let texts = frame(&mut app, &ctx, vec![]);
-        assert!(!has(&texts, "Scale Corners"), "closed at first");
-        // The button is an icon at the end of the angle row, under the H: field: sweep that row.
-        let h = texts.iter().find(|(t, _)| t == "H:").unwrap().1;
-        let mut open = None;
-        'sweep: for dy in (12..60).step_by(6) {
-            for x in (120..300).step_by(6) {
-                let at = egui::pos2(x as f32, h.bottom() + dy as f32);
-                let b = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() };
-                frame(&mut app, &ctx, vec![Event::PointerMoved(at), b(true)]);
-                frame(&mut app, &ctx, vec![b(false)]);
-                let texts = frame(&mut app, &ctx, vec![]);
-                if has(&texts, "Scale Corners") {
-                    open = Some(texts);
-                    break 'sweep;
-                }
-            }
-        }
-        let texts = open.expect("More Options opens the popup");
-        let (sc, ss) = (app.session.prefs.scale_corners, app.session.prefs.scale_strokes);
-        click(&mut app, &ctx, &texts, "Scale Corners");
-        assert_eq!(app.session.prefs.scale_corners, !sc);
-        let texts = frame(&mut app, &ctx, vec![]);
-        assert!(has(&texts, "Scale Strokes & Effects"), "still open after a toggle");
-        click(&mut app, &ctx, &texts, "Scale Strokes & Effects");
-        assert_eq!(app.session.prefs.scale_strokes, !ss);
-    }
-
-    /// Both panels forward the Move Artwork toggle when their actual X field is edited.
-    #[test]
-    fn artboard_coordinate_fields_move_art_in_properties_and_transform() {
-        for draw in [show as fn(&mut VectorcraftApp, &mut Ui), super::super::transform::show] {
-            for move_art in [false, true] {
-                let mut app = VectorcraftApp::new(Session::new(), Default::default());
-                app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
-                let id = app.run("shape.rectangle", json!({"x": 10, "y": 20, "width": 30, "height": 40})).unwrap()["id"].as_u64().unwrap();
-                app.select_tool("artboard");
-                app.session.set_tool_option("moveArt", &json!(move_art));
-                let ctx = egui::Context::default();
-                panel_frame(&mut app, &ctx, vec![], draw);
-                let texts = panel_frame(&mut app, &ctx, vec![], draw);
-                let label = texts.iter().find(|(t, _)| t == "X:").unwrap().1;
-                let at = egui::pos2(label.right() + 40.0, label.center().y);
-                let press = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() };
-                panel_frame(&mut app, &ctx, vec![Event::PointerMoved(at), press(true)], draw);
-                panel_frame(&mut app, &ctx, vec![press(false)], draw);
-                panel_frame(
-                    &mut app,
-                    &ctx,
-                    vec![Event::Key { key: egui::Key::ArrowUp, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }],
-                    draw,
-                );
-                let d = &app.session.doc().unwrap().doc;
-                assert_eq!(d.artboards[0].rect.x0, 1.0, "the focused X field steps its position");
-                assert_eq!(d.node(vectorcraft_doc::NodeId(id)).unwrap().geometric_bounds().unwrap().x0, if move_art { 11.0 } else { 10.0 });
-                app.run("edit.undo", json!({})).unwrap();
-                let d = &app.session.doc().unwrap().doc;
-                assert_eq!(d.artboards[0].rect.x0, 0.0);
-                assert_eq!(d.node(vectorcraft_doc::NodeId(id)).unwrap().geometric_bounds().unwrap().x0, 10.0);
-            }
-        }
-    }
-
-    /// #530: Edit Artboards shows the active artboard, with New Artboard, Delete Artboard and Exit.
-    /// #775: type's Paragraph section has Hyphenate, and its checkbox turns it on.
-    #[test]
-    fn type_paragraph_section_hyphenates() {
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
-        app.run("text.create", json!({"x": 10, "y": 50, "text": "Paragraph"})).unwrap();
-        let ctx = egui::Context::default();
-        frame(&mut app, &ctx, vec![]);
-        let texts = frame(&mut app, &ctx, vec![]);
-        click(&mut app, &ctx, &texts, "Hyphenate");
-        let hyphenate = |app: &VectorcraftApp| crate::panels::character::text_style(app).unwrap().1.hyphenate;
-        assert!(hyphenate(&app));
-    }
-
-    #[test]
-    fn edit_artboards_adds_artboards_and_exits() {
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
-        let ctx = egui::Context::default();
-        let texts = frame(&mut app, &ctx, vec![]);
-        click(&mut app, &ctx, &texts, "Edit Artboards");
-        assert_eq!(app.session.tool_id(), "artboard");
-        let texts = frame(&mut app, &ctx, vec![]);
-        assert!(texts.iter().any(|(t, _)| t == "Artboard 1") && texts.iter().any(|(t, _)| t == "200 pt"), "{texts:?}");
-        click(&mut app, &ctx, &texts, "New Artboard");
-        let boards = |app: &VectorcraftApp| app.session.active().unwrap().doc.artboards.len();
-        assert_eq!(boards(&app), 2);
-        let texts = frame(&mut app, &ctx, vec![]);
-        assert!(texts.iter().any(|(t, _)| t == "Artboard 2"), "the new artboard is the active one: {texts:?}");
-        click(&mut app, &ctx, &texts, "Delete Artboard");
-        assert_eq!(boards(&app), 1);
-        let texts = frame(&mut app, &ctx, vec![]);
-        click(&mut app, &ctx, &texts, "Exit");
-        assert_eq!(app.session.tool_id(), "selection");
-    }
-
-    /// #681: Rearrange All opens Rearrange All Artboards in one click, from the Document section
-    /// (only with several artboards) and from Edit Artboards' Quick Actions.
-    #[test]
-    fn rearrange_all_opens_the_dialog() {
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
-        let ctx = egui::Context::default();
-        assert!(!frame(&mut app, &ctx, vec![]).iter().any(|(t, _)| t == "Rearrange All"), "one artboard: nothing to rearrange");
-        app.run("artboard.new", json!({})).unwrap();
-        let texts = frame(&mut app, &ctx, vec![]);
-        click(&mut app, &ctx, &texts, "Rearrange All");
-        let kind = |app: &VectorcraftApp| app.ui.dialog.as_ref().map(|d| d.kind.clone());
-        assert_eq!(kind(&app).as_deref(), Some(crate::dialogs::rearrange_artboards::KIND));
-        app.ui.dialog = None;
-        app.select_tool("artboard");
-        let texts = frame(&mut app, &ctx, vec![]);
-        click(&mut app, &ctx, &texts, "Rearrange All");
-        assert_eq!(kind(&app).as_deref(), Some(crate::dialogs::rearrange_artboards::KIND));
-    }
-
-    /// #671: Edit Artboards shows the artboard's preset (Custom when it matches none) and its
-    /// orientation; the other orientation swaps its width and height, its corner staying put.
-    #[test]
-    fn edit_artboards_shows_the_preset_and_flips_the_orientation() {
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.run("file.new", json!({"preset": "Letter"})).unwrap();
-        app.run("artboard.setProps", json!({"index": 0, "x": 10, "y": 20})).unwrap();
-        app.select_tool("artboard");
-        let ctx = egui::Context::default();
-        let texts = frame(&mut app, &ctx, vec![]);
-        assert!(texts.iter().any(|(t, _)| t == "Preset:") && texts.iter().any(|(t, _)| t == "Letter"), "{texts:?}");
-        // The row's clickable widgets, left to right: the preset combo, Portrait, Landscape.
-        let row = texts.iter().find(|(t, _)| t == "Preset:").map(|(_, r)| *r).unwrap();
-        let buttons: Vec<Rect> = ctx.viewport(|vp| {
-            let mut r: Vec<Rect> = vp
-                .prev_pass
-                .widgets
-                .layers()
-                .flat_map(|(_, w)| w.iter())
-                .filter(|w| w.sense.senses_click() && w.rect.y_range().contains(row.center().y) && w.rect.left() > row.right())
-                .map(|w| w.rect)
-                .collect();
-            r.sort_by(|a, b| a.left().total_cmp(&b.left()));
-            r
-        });
-        let landscape = buttons.last().unwrap().center();
-        let press = |pressed| Event::PointerButton { pos: landscape, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
-        frame(&mut app, &ctx, vec![Event::PointerMoved(landscape), press(true)]);
-        frame(&mut app, &ctx, vec![press(false)]);
-        let rect = app.session.active().unwrap().doc.artboards[0].rect;
-        assert_eq!((rect.x0, rect.y0, rect.width(), rect.height()), (10.0, 20.0, 792.0, 612.0), "landscape, same corner");
-        let texts = frame(&mut app, &ctx, vec![]);
-        assert!(texts.iter().any(|(t, _)| t == "Letter"), "still Letter, turned: {texts:?}");
-        app.run("artboard.setProps", json!({"index": 0, "width": 333})).unwrap();
-        assert!(frame(&mut app, &ctx, vec![]).iter().any(|(t, _)| t == "Custom"));
-    }
-
-    /// #602: Edit Artboards shows Move and Scale Artwork with Artboard; with Scale on, a new size
-    /// (here the other orientation) takes the art on the artboard along.
-    #[test]
-    fn edit_artboards_scales_the_art_with_scale_artwork_with_artboard() {
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
-        let r = app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
-        app.select_tool("artboard");
-        let ctx = egui::Context::default();
-        let texts = frame(&mut app, &ctx, vec![]);
-        assert!(texts.iter().any(|(t, _)| t == "Move Artwork with Artboard"), "{texts:?}");
-        assert_eq!(app.session.tool_options()["scaleArt"], false);
-        click(&mut app, &ctx, &texts, "Scale Artwork with Artboard");
-        assert_eq!(app.session.tool_options()["scaleArt"], true);
-        // Portrait: 100 × 200, the art scaled by ½ across and 2 down.
-        let texts = frame(&mut app, &ctx, vec![]);
-        let row = texts.iter().find(|(t, _)| t == "Preset:").map(|(_, r)| *r).unwrap();
-        let portrait = ctx.viewport(|vp| {
-            let mut r: Vec<Rect> = vp
-                .prev_pass
-                .widgets
-                .layers()
-                .flat_map(|(_, w)| w.iter())
-                .filter(|w| w.sense.senses_click() && w.rect.y_range().contains(row.center().y) && w.rect.left() > row.right())
-                .map(|w| w.rect)
-                .collect();
-            r.sort_by(|a, b| a.left().total_cmp(&b.left()));
-            r[r.len() - 2].center()
-        });
-        let press = |pressed| Event::PointerButton { pos: portrait, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
-        frame(&mut app, &ctx, vec![Event::PointerMoved(portrait), press(true)]);
-        frame(&mut app, &ctx, vec![press(false)]);
-        let d = &app.session.active().unwrap().doc;
-        let ab = d.artboards[0].rect;
-        assert_eq!((ab.width(), ab.height()), (100.0, 200.0));
-        let b = d.node(vectorcraft_doc::NodeId(r)).unwrap().geometric_bounds().unwrap();
-        assert_eq!((b.x0, b.y0, b.width(), b.height()), (10.0, 40.0, 20.0, 80.0));
+/// Refresh the derived action list before the dock decides whether it can replay.
+pub(crate) fn prepare_memo(app: &mut VectorcraftApp) {
+    if app.session.tool_id() != "artboard" && app.session.active().is_some_and(|st| !st.selection.objects.is_empty()) {
+        refresh_quick_actions(app);
     }
 }
+
+/// The key [`prepare_memo`] refreshes the Quick Actions on, while they show: a key that differs from the one the
+/// cache was built for means the panel lists other actions.
+pub(crate) fn quick_actions_version(app: &VectorcraftApp) -> Option<u64> {
+    let has_actions = app.session.tool_id() != "artboard" && app.session.active().is_some_and(|st| !st.selection.objects.is_empty());
+    has_actions.then(|| quick_actions_key(app))
+}
+
+/// The displayed definitions and command states. The cache's refresh key is internal to Properties.
+pub(crate) fn memo_quick_actions(app: &VectorcraftApp) -> impl PartialEq + Send + Sync + use<> {
+    let has_actions = app.session.tool_id() != "artboard" && app.session.active().is_some_and(|st| !st.selection.objects.is_empty());
+    has_actions.then(|| {
+        let actions = app.ui.properties_panel.quick_actions.as_ref().map(|(_, actions)| Arc::clone(actions)).unwrap_or_default();
+        let state = |run: &CommandRef| app.menus.states.get(run).cloned();
+        let states = actions.iter().map(|action| state(&action.run)).collect::<Vec<_>>();
+        (actions, states, state(&CommandRef::new("select.globalEdit")))
+    })
+}
+
+/// [`quick_actions::shown`], listed again only when [`quick_actions_key`] changed.
+fn shown_quick_actions(app: &mut VectorcraftApp) -> Arc<[quick_actions::Shown]> {
+    refresh_quick_actions(app);
+    app.ui.properties_panel.quick_actions.as_ref().map(|(_, actions)| Arc::clone(actions)).unwrap_or_default()
+}
+
+fn refresh_quick_actions(app: &mut VectorcraftApp) {
+    let key = quick_actions_key(app);
+    if app.ui.properties_panel.quick_actions.as_ref().is_some_and(|(kept, _)| *kept == key) {
+        return;
+    }
+    let actions = quick_actions::shown(app).into();
+    app.ui.properties_panel.quick_actions = Some((key, actions));
+}
+
+/// The ellipsis button that shows the panel `panel` for the section's further options.
+fn more_options(ui: &mut Ui, panel: &str, tip: &'static str) {
+    IconButton::command(IconId::new("ellipsis"), CommandRef::with_params("window.panel", json!({ "panel": panel }))).label(tip).show(ui);
+}
+
+/// The Quick Actions the selection offers, in order.
+#[cfg(test)]
+pub(crate) fn quick_actions(app: &mut VectorcraftApp) -> Vec<QuickAction> {
+    prioritized_actions(app).into_iter().filter_map(|(action, on)| on.then_some(action)).collect()
+}
+
+/// The order used on the panel and when initializing a custom list.
+fn prioritized_actions(app: &mut VectorcraftApp) -> Vec<(QuickAction, bool)> {
+    let mut actions = default_actions(app);
+    let priority: &[&str] = match quick_actions::kind(app) {
+        Some("type") => &["ui.findAndReplace", "type.createOutlines", "ui.retype"],
+        Some("image") => {
+            &["ui.cropImage", "object.maskImage", crate::addons::image::REMOVE_BACKGROUND, "ui.retype", crate::panels::concept_vector::OPEN]
+        }
+        Some("path") => &["object.expandShape", "object.path.offsetPath", "object.path.simplify", "ui.recolorDialog"],
+        Some("group") => &["object.isolate", "object.ungroup", "ui.recolorDialog"],
+        Some("multiple") => &["object.group", "object.clippingMask.make", quick_actions::UNITE, "livePaint.merge"],
+        _ => &[],
+    };
+    actions.sort_by_key(|(action, _)| priority.iter().position(|command| *command == action.command).unwrap_or(priority.len()));
+    actions
+}
+
+/// Every default Quick Action in order, paired with whether the selection offers it.
+pub(crate) fn default_actions(app: &mut VectorcraftApp) -> Vec<(QuickAction, bool)> {
+    #[cfg(test)]
+    QUICK_ACTION_LISTS.with(|n| n.set(n.get() + 1));
+    let n_sel = super::selection_len(app);
+    let first = first_selected(app);
+    let kind = first.as_deref().map(|n| &n.kind);
+    let (has_group, all_vector) = app.session.active().map_or((false, false), |st| {
+        let kinds = || st.selection.objects.iter().map(|id| st.doc.node(*id).map(|node| &node.kind));
+        (
+            kinds().any(|kind| matches!(kind, Some(NodeKind::Group { .. }))),
+            kinds().all(|kind| matches!(kind, Some(NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. }))),
+        )
+    });
+    // With Ungroup Keeps Clipping Masks on, Ungroup is offered only when a selected object it acts on is a group
+    // that is neither a clip group nor a clipping path.
+    let ungroups =
+        has_group && (!app.session.prefs.ungroup_keeps_clipping_masks || vectorcraft_engine::cmd::selection_has_ungroup_target(&app.session));
+    let is_live = matches!(kind, Some(NodeKind::Path { live: Some(l), .. }) if !matches!(**l, LiveShape::Path { .. }));
+    // Blend Options for one selected blend, Merge Live Paint for a Live Paint group selected with more to merge into
+    // it, as the Properties panel overview lists them
+    // (<https://helpx.adobe.com/illustrator/desktop/get-started/learn-the-basics/properties-panel-overview.html>,
+    // <https://helpx.adobe.com/illustrator/using/blending-objects.html>, #4817).
+    let blend_options = n_sel == 1 && matches!(kind, Some(NodeKind::Blend { .. }));
+    let merge_live_paint = can_merge_live_paint(app);
+    // Repeat Options for one selected repeat, or one object of its source art in isolation mode (#5181).
+    let repeat_options = n_sel == 1 && crate::menus::enabled(app, "object.repeat.options");
+    let is_image = n_sel == 1 && matches!(kind, Some(NodeKind::Image(_)));
+    let mut actions = vec![];
+    let mut add = |on: bool, label: &'static str, command: &'static str| actions.push((QuickAction { label, command }, on));
+    add(n_sel > 1, tl!("Group"), "object.group");
+    add(n_sel > 1, tl!("Make Clipping Mask"), "object.clippingMask.make");
+    add(n_sel > 1 && all_vector, tl!("Unite"), quick_actions::UNITE);
+    add(merge_live_paint, tl!("Merge Live Paint"), "livePaint.merge");
+    add(blend_options, tl!("Blend Options"), "ui.blendOptions");
+    add(repeat_options, tl!("Repeat Options"), "object.repeat.options");
+    add(ungroups, tl!("Ungroup"), "object.ungroup");
+    add(n_sel == 1 && has_group, tl!("Isolate Group"), "object.isolate");
+    add(is_live, tl!("Expand Shape"), "object.expandShape");
+    // A dynamic symbol instance with appearance changes of its own: Reset shows the symbol's again.
+    add(super::symbols::changed_instances_selected(app), tl!("Reset"), "symbol.instance.reset");
+    add(multi_color(app), tl!("Recolor"), "ui.recolorDialog");
+    add(is_image, tl!("Crop Image"), "ui.cropImage");
+    add(is_image, tl!("Concept to Vector"), crate::panels::concept_vector::OPEN);
+    add(is_image, tl!("Mask"), "object.maskImage");
+    // Remove Background at once with its defaults.
+    let remove_background = crate::addons::image::REMOVE_BACKGROUND;
+    add(is_image && crate::menus::enabled(app, remove_background), tl!("Remove Background"), remove_background);
+    let has_type = app
+        .session
+        .active()
+        .is_some_and(|st| st.selection.objects.iter().any(|id| st.doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Text(_)))));
+    // A type selection's own Quick Actions: Create Outlines, Retype and Find and Replace…
+    // (<https://helpx.adobe.com/illustrator/desktop/get-started/learn-the-basics/properties-panel-overview.html>).
+    // Retype also accepts outlined paths and placed images through its registered command's selection check.
+    let retype = crate::menus::enabled(app, "type.retype") || (has_type && crate::menus::enabled(app, "ui.retype"));
+    add(has_type && crate::menus::enabled(app, "type.createOutlines"), tl!("Create Outlines"), "type.createOutlines");
+    add(retype, tl!("Retype"), "ui.retype");
+    add(has_type, tl!("Find and Replace…"), "ui.findAndReplace");
+    add(n_sel > 0, tl!("Offset Path"), "object.path.offsetPath");
+    add(n_sel > 0, tl!("Simplify"), "object.path.simplify");
+    add(true, tl!("Arrange: Bring to Front"), "object.arrange.bringToFront");
+    add(true, tl!("Lock"), "object.lock");
+    for (a, on) in &mut actions {
+        if *on
+            && matches!(
+                a.command,
+                "object.lock"
+                    | "object.isolate"
+                    | "object.clippingMask.make"
+                    | "object.path.offsetPath"
+                    | "object.path.simplify"
+                    | "object.arrange.bringToFront"
+                    | "object.group"
+                    | "object.ungroup"
+            )
+        {
+            *on = crate::menus::enabled(app, a.command);
+        }
+    }
+    actions
+}
+
+/// Whether Merge Live Paint can take the selection: a Live Paint group and something more among the selected objects
+/// it acts on, an outline to merge, and nothing Live Paint refuses.
+fn can_merge_live_paint(app: &VectorcraftApp) -> bool {
+    use vectorcraft_tools::builder::{has_live_paint_outline, is_live_paint, live_paint_takes};
+    let roots = vectorcraft_engine::cmd::selected_root_ids(&app.session);
+    app.session.active().is_some_and(|st| {
+        let nodes = || roots.iter().filter_map(|id| st.doc.node(*id));
+        roots.len() > 1 && nodes().any(is_live_paint) && nodes().all(live_paint_takes) && nodes().any(has_live_paint_outline)
+    })
+}
+
+/// Whether the selection uses more than one colour (`recolor.colors` lists more than one,
+/// [`vectorcraft_engine::Session::several_colors_used`]), which offers the Recolor quick action;
+/// memoised per document revision.
+pub(crate) fn multi_color(app: &mut VectorcraftApp) -> bool {
+    let Some(st) = app.session.active() else { return false };
+    let key = (st.uid, st.revision);
+    if let Some((k, multi)) = app.canvas.multi_color
+        && k == key
+    {
+        return multi;
+    }
+    let multi = app.session.several_colors_used();
+    app.canvas.multi_color = Some((key, multi));
+    multi
+}
+
+/// The panel's heading: what the sections are for (the artboards with the Artboard tool, the
+/// selected ruler guides), No Selection with nothing selected (the Document section follows it), else the
+/// selection's kind.
+fn heading(first: Option<&vectorcraft_doc::Node>, n_sel: usize, editing_artboards: bool, guides: bool) -> String {
+    match (first, n_sel) {
+        _ if editing_artboards => tl!("Artboard").to_string(),
+        (None, _) if guides => tl!("Guides").to_string(),
+        (None, _) => tl!("No Selection").to_string(),
+        (_, n) if n > 1 => crate::i18n::tn(n as u64, "{n} Object", "{n} Objects"),
+        (Some(n), _) if crate::panels::image_trace::is_trace(n) => tl!("Image Tracing").to_string(),
+        (Some(n), _) => tl!(n.kind_label()).to_string(),
+    }
+}
+
+/// Whether a field, a dialog or the font menu previews an edit that can change what a type control outside the panels
+/// shows ([`selection_sections::previewing`]).
+pub(crate) fn previewing_type(app: &VectorcraftApp) -> bool {
+    selection_sections::previewing(app) || crate::font_menu::owns_preview(app)
+}
+
+mod appearance_section;
+mod artboard_sections;
+mod document_sections;
+mod object_sections;
+mod selection_sections;
+mod tool_section;
+mod transform_section;
+mod type_sections;
+
+pub(crate) use appearance_section::{GlobalEditKey, global_edit_popover};
+pub(crate) use artboard_sections::{ArtboardSizeChoice, artboard_presets, artboard_size_controls, artboard_size_row};
+pub(crate) use object_sections::objects_on_path_detachable;
+pub use tool_section::install_tool_draft_input;
+#[cfg(test)]
+pub(crate) use tool_section::note_routed_text_input;
+pub(crate) use tool_section::{commit_tool_draft, drop_unshown_tool_draft};
+pub use transform_section::transform_section;
+pub(crate) use type_sections::focus_off_canvas;
+pub use type_sections::type_sections;
+
+pub(crate) mod dynamic_text;
+pub(crate) mod graph;
+pub(crate) mod quick_actions;
+pub(crate) mod vertical_align;
+
+#[cfg(test)]
+mod tests;
