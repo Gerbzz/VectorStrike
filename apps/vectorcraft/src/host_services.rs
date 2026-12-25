@@ -975,6 +975,7 @@ pub(crate) fn services(window: Parent) -> Services {
 /// request and does not open the password storage. The error [`open_link`] gives names the address, which for the
 /// approval page is a secret, so it is dropped. `None` in a Flatpak: its sandbox does not reach the password storage, so
 /// no sign-in could be kept.
+#[allow(dead_code)]
 pub(crate) fn artcraft() -> Option<ArtCraftHost> {
     if std::path::Path::new("/.flatpak-info").exists() {
         return None;
@@ -993,6 +994,7 @@ pub(crate) fn artcraft() -> Option<ArtCraftHost> {
 /// The folder of the account list and which Craft apps use it. A copy with `portable` settings keeps the list beside
 /// them, in the folder the other portable Craft apps there use, also where only VectorCraft's own rule finds the copy
 /// portable: by `VectorCraft.portable`, or beside an AppImage.
+#[allow(dead_code)]
 fn sign_in_folder(suite: paths::Resolved, portable: Option<std::path::PathBuf>) -> (Option<std::path::PathBuf>, Installation) {
     match (suite.rule, portable.as_deref().and_then(std::path::Path::parent)) {
         (paths::Rule::Platform | paths::Rule::Nowhere, Some(beside)) => (Some(beside.join(paths::PORTABLE_DIR)), Installation::PortableFolder),

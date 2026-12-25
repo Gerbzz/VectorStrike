@@ -14,11 +14,10 @@ use crate::VectorcraftApp;
 /// Discord's brand colour (a colour, not a logo).
 const DISCORD: Color32 = Color32::from_rgb(0x58, 0x65, 0xF2);
 
-/// The Discord button: the app's filled push button with no edge, as production's app bar drew it, with Discord's colour
-/// on its icon alone. It opens the community link.
+/// The community button: opens VectorStrike's community link.
 pub fn discord_button(app: &mut VectorcraftApp, ui: &mut Ui) {
     let icon = IconSpec::svg(IconId::new("message-circle")).data_color(DataColor::new(DISCORD));
-    let shown = Button::new(tl!("Discord")).icon(icon).tooltip(tl!("Join the ArtCraft community on Discord (discord.gg/artcraft)")).show(ui);
+    let shown = Button::new(tl!("Community")).icon(icon).tooltip(tl!("VectorStrike community on GitHub Discussions")).show(ui);
     if shown.clicks > 0 {
         app.open_link("help.discord");
     }
@@ -29,11 +28,7 @@ pub fn discord_button(app: &mut VectorcraftApp, ui: &mut Ui) {
 pub fn link_urls(app: &mut VectorcraftApp) -> [(&'static str, String); 3] {
     let l = app.session.execute("help.links", &serde_json::json!({})).unwrap_or_default();
     let url = |k: &str| l[k].as_str().unwrap_or("").to_string();
-    [
-        (tl!("ArtCraft website"), url("website")),
-        (tl!("VectorCraft on getartcraft.com"), url("appPage")),
-        (tl!("Source code on GitHub"), url("github")),
-    ]
+    [(tl!("PWDS website"), url("website")), (tl!("VectorStrike Home"), url("appPage")), (tl!("Source code on GitHub"), url("github"))]
 }
 
 #[cfg(test)]
@@ -66,15 +61,15 @@ mod tests {
         assert_eq!(
             opened,
             [
-                "https://discord.gg/artcraft",
-                "https://getartcraft.com",
-                "https://getartcraft.com/apps/vectorcraft",
-                "https://github.com/storytold/vectorcraft"
+                "https://github.com/Gerbzz/VectorStrike/discussions",
+                "https://prowebdevsolutions.com",
+                "https://github.com/Gerbzz/VectorStrike",
+                "https://github.com/Gerbzz/VectorStrike"
             ]
         );
         // The control channel / MCP path returns the URL without opening a browser.
         let v = app.run("help.discord", serde_json::json!({})).unwrap();
-        assert_eq!(v["url"], "https://discord.gg/artcraft");
+        assert_eq!(v["url"], "https://github.com/Gerbzz/VectorStrike/discussions");
         assert!(opened_in_frame(&mut app, &ctx).is_empty(), "nothing more is opened");
     }
 
@@ -83,7 +78,7 @@ mod tests {
         crate::i18n::set_current(crate::i18n::Lang::EN);
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
         let links = link_urls(&mut app);
-        assert_eq!(links.each_ref().map(|(label, _)| *label), ["ArtCraft website", "VectorCraft on getartcraft.com", "Source code on GitHub"]);
+        assert_eq!(links.each_ref().map(|(label, _)| *label), ["PWDS website", "VectorStrike Home", "Source code on GitHub"]);
         for (label, url) in &links {
             assert!(url.starts_with("https://"), "{label}: {url}");
         }

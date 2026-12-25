@@ -1,0 +1,16 @@
+{
+  "id": "vectorstrike",
+  "name": "VectorStrike",
+  "repo": "Gerbzz/VectorStrike",
+  "category": "vector-graphics",
+  "lane": "bucket_a",
+  "upstream": "storytold/vectorcraft",
+  "upstream_commit": "2d91fa004e75ab2342b2fa578062c47ccb217eeb",
+  "stack": "rust-egui-wgpu",
+  "binary_name": "vectorstrike.exe",
+  "cli_binary_name": "vectorcraft-cli.exe",
+  "portable_zip_pattern": "VectorStrike-windows-x64.zip",
+  "launcher_zip_pattern": "vectorstrike-{version}-windows-x64-portable.zip",
+  "appdata_dir": "%APPDATA%\\VectorStrike",
+  "release_workflow": ".github/workflows/release-windows.yml"
+}

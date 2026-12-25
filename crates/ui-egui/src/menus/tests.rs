@@ -750,7 +750,7 @@ fn create_font_is_available_with_or_without_an_active_drawing() {
 fn help_f1_opens_discover_without_a_document() {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
     let help = menu_nodes("Help");
-    assert!(command_rows(&help).iter().any(|(label, id, _)| (*label, *id) == ("VectorCraft Help…", "help.discover")));
+    assert!(command_rows(&help).iter().any(|(label, id, _)| (*label, *id) == ("VectorStrike Help…", "help.discover")));
     assert!(enabled(&app, "help.discover"));
     let ctx = crate::testing::ui_context();
     for _ in 0..3 {

@@ -35,7 +35,7 @@ pub const PAGE: &str = "ArtCraft Account";
 const USE_ARTCRAFT: &str = tl_later!("Use ArtCraft in This App");
 
 /// Where the desktop app is downloaded. The account crate, which has the other addresses, is not in the web build.
-const DESKTOP_APP: &str = "https://getartcraft.com/apps/vectorcraft";
+const DESKTOP_APP: &str = "https://github.com/Gerbzz/VectorStrike";
 
 /// What the settings file keeps of the page. A file from before the page reads as on.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

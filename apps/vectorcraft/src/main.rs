@@ -1320,7 +1320,7 @@ fn main() -> std::process::ExitCode {
                     // A graphics, plug-in or hang message may be up already: keep it, as above.
                     if app.ui.status.is_empty() {
                         app.status(
-                            "The previous VectorCraft Nightly session did not finish normally. Nothing has been sent anywhere; Help › About has this build's version for a bug report",
+                            "The previous VectorStrike Nightly session did not finish normally. Nothing has been sent anywhere; Help › About has this build's version for a bug report",
                         );
                     }
                     nightly_session::mark_notice_shown();
@@ -1352,10 +1352,8 @@ fn main() -> std::process::ExitCode {
                 {
                     app = app.with_agents(agents);
                 }
-                // The person's sign-in is the stable app's: a nightly and a run without preferences leave it alone.
-                if !nightly && prefs_enabled() {
-                    app.services.artcraft = host_services::artcraft();
-                }
+                // Upstream ArtCraft cloud account sign-in is disabled in VectorStrike.
+                let _ = &nightly;
                 #[cfg(target_os = "macos")]
                 {
                     open_documents::set_ui(&cc.egui_ctx);
@@ -1377,7 +1375,7 @@ fn main() -> std::process::ExitCode {
                 // status messages do not replace it.
                 #[cfg(all(target_os = "macos", feature = "wgpu"))]
                 if let Some(e) = &handoff_error {
-                    app.status(format!("VectorCraft started again, and the files it was asked to open could not be read ({e}). Open them again"));
+                    app.status(format!("VectorStrike started again, and the files it was asked to open could not be read ({e}). Open them again"));
                 }
                 // With General › Run Startup Scripts on and Safe Mode off, the startup scripts run
                 // now, as the person's own; in Safe Mode they wait for the choice that ends it.

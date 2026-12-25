@@ -449,7 +449,7 @@ fn home_title_after(app: &mut VectorcraftApp, ctx: &egui::Context, size: egui::V
     let titles: Vec<egui::Rect> = crate::tests_labels::painted_shapes(&out.shapes)
         .into_iter()
         .filter_map(|(shape, transform, _)| match shape {
-            egui::Shape::Text(t) if t.galley.text() == "Welcome to VectorCraft" => Some(transform * t.visual_bounding_rect()),
+            egui::Shape::Text(t) if t.galley.text() == "Welcome to VectorStrike" => Some(transform * t.visual_bounding_rect()),
             _ => None,
         })
         .collect();

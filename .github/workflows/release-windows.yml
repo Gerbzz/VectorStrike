@@ -1,0 +1,180 @@
+name: Release Windows
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional release version override (defaults to Cargo.toml workspace version)"
+        required: false
+        default: ""
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-windows-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  VECTORSTRIKE_REQUIRE_WINRES: "1"
+
+jobs:
+  release-windows:
+    name: Build & Package Windows x64
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Resolve release metadata
+        id: meta
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = ""
+          if ($env:GITHUB_REF -like "refs/tags/v*") {
+            $version = $env:GITHUB_REF.Substring("refs/tags/v".Length)
+          } elseif (-not [string]::IsNullOrWhiteSpace("${{ inputs.version }}")) {
+            $version = "${{ inputs.version }}".Trim().TrimStart("v")
+          } else {
+            $cargoToml = Get-Content -Path "Cargo.toml" -Raw
+            if ($cargoToml -match '(?ms)\[workspace\.package\].*?^\s*version\s*=\s*"([^"]+)"') {
+              $version = $Matches[1]
+            } else {
+              throw "Failed to parse [workspace.package] version from Cargo.toml"
+            }
+          }
+          $commit = $env:GITHUB_SHA
+          $shortSha = $commit.Substring(0, 12)
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "commit=$commit" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "short_sha=$shortSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Resolved VectorStrike version=$version commit=$shortSha"
+
+      - name: Validate workspace metadata and launcher manifest
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo metadata --locked --no-deps --format-version 1 | Out-Null
+          $app = Get-Content -Path "strike-app.json" -Raw | ConvertFrom-Json
+          if ($app.id -ne "vectorstrike" -or $app.binary_name -ne "vectorstrike.exe") {
+            throw "strike-app.json mismatch: id=$($app.id) binary_name=$($app.binary_name)"
+          }
+
+      - name: Build Windows x64 release binaries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --locked --release -p vectorcraft --bin vectorstrike
+          cargo build --locked --release -p vectorcraft-cli --bin vectorcraft-cli
+
+      - name: Package portable ZIP and build-manifest.json
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = "${{ steps.meta.outputs.version }}"
+          $commit = "${{ steps.meta.outputs.commit }}"
+          $builtAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+
+          $distDir = Join-Path $PWD "dist"
+          $stageDir = Join-Path $distDir "stage\VectorStrike"
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+
+          $guiExe = Join-Path $PWD "target\release\vectorstrike.exe"
+          $cliExe = Join-Path $PWD "target\release\vectorcraft-cli.exe"
+          if (-not (Test-Path $guiExe)) { throw "Missing built binary: $guiExe" }
+          if (-not (Test-Path $cliExe)) { throw "Missing built binary: $cliExe" }
+
+          Copy-Item -Path $guiExe -Destination (Join-Path $stageDir "vectorstrike.exe")
+          Copy-Item -Path $cliExe -Destination (Join-Path $stageDir "vectorcraft-cli.exe")
+          # Portable marker keeps settings in VectorStrikeData beside the executable.
+          Set-Content -Path (Join-Path $stageDir "portable.txt") -Value "" -NoNewline -Encoding ascii
+          Copy-Item -Path "strike-app.json" -Destination (Join-Path $stageDir "strike-app.json")
+
+          foreach ($doc in @("LICENSE-MIT", "LICENSE-APACHE", "NOTICE", "ATTRIBUTION.md", "ASSETS.md", "STRIKE_PROVENANCE.md")) {
+            if (Test-Path $doc) {
+              Copy-Item -Path $doc -Destination (Join-Path $stageDir $doc)
+            }
+          }
+          if (Test-Path "licenses") {
+            Copy-Item -Path "licenses" -Destination (Join-Path $stageDir "licenses") -Recurse
+          }
+
+          $guiHash = (Get-FileHash -Path (Join-Path $stageDir "vectorstrike.exe") -Algorithm SHA256).Hash.ToLowerInvariant()
+          $cliHash = (Get-FileHash -Path (Join-Path $stageDir "vectorcraft-cli.exe") -Algorithm SHA256).Hash.ToLowerInvariant()
+          $guiSize = (Get-Item (Join-Path $stageDir "vectorstrike.exe")).Length
+          $cliSize = (Get-Item (Join-Path $stageDir "vectorcraft-cli.exe")).Length
+
+          $manifest = [ordered]@{
+            schema_version  = 1
+            id              = "vectorstrike"
+            name            = "VectorStrike"
+            repo            = "Gerbzz/VectorStrike"
+            version         = $version
+            commit          = $commit
+            built_at        = $builtAt
+            target          = "x86_64-pc-windows-msvc"
+            binary_name     = "vectorstrike.exe"
+            cli_binary_name = "vectorcraft-cli.exe"
+            checksums       = [ordered]@{
+              "vectorstrike.exe"    = $guiHash
+              "vectorcraft-cli.exe" = $cliHash
+            }
+            files           = @(
+              [ordered]@{ name = "vectorstrike.exe"; sha256 = $guiHash; size_bytes = $guiSize }
+              [ordered]@{ name = "vectorcraft-cli.exe"; sha256 = $cliHash; size_bytes = $cliSize }
+            )
+          }
+
+          $manifestJson = $manifest | ConvertTo-Json -Depth 6
+          $manifestStagePath = Join-Path $stageDir "build-manifest.json"
+          $manifestDistPath = Join-Path $distDir "build-manifest.json"
+          [System.IO.File]::WriteAllText($manifestStagePath, "$manifestJson`n", [System.Text.UTF8Encoding]::new($false))
+          [System.IO.File]::WriteAllText($manifestDistPath, "$manifestJson`n", [System.Text.UTF8Encoding]::new($false))
+
+          $canonicalZip = Join-Path $distDir "VectorStrike-windows-x64.zip"
+          $launcherZip = Join-Path $distDir "vectorstrike-$version-windows-x64-portable.zip"
+          Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $canonicalZip -Force
+          Copy-Item -Path $canonicalZip -Destination $launcherZip -Force
+
+          $sumLines = foreach ($file in @("VectorStrike-windows-x64.zip", "vectorstrike-$version-windows-x64-portable.zip", "build-manifest.json")) {
+            $full = Join-Path $distDir $file
+            $hash = (Get-FileHash -Path $full -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $file"
+          }
+          [System.IO.File]::WriteAllText((Join-Path $distDir "SHA256SUMS.txt"), ($sumLines -join "`n") + "`n", [System.Text.UTF8Encoding]::new($false))
+
+          Get-ChildItem -Path $distDir -File | Format-Table Name, Length -AutoSize
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VectorStrike-windows-x64
+          path: |
+            dist/VectorStrike-windows-x64.zip
+            dist/vectorstrike-*-windows-x64-portable.zip
+            dist/build-manifest.json
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: VectorStrike ${{ github.ref_name }}
+          generate_release_notes: true
+          files: |
+            dist/VectorStrike-windows-x64.zip
+            dist/vectorstrike-*-windows-x64-portable.zip
+            dist/build-manifest.json
+            dist/SHA256SUMS.txt

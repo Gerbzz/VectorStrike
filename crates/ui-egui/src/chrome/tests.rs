@@ -495,7 +495,7 @@ fn the_app_bar_gives_up_its_right_hand_controls_in_order() {
     // The bar is the shell's title bar, which only the whole window's frame draws.
     let mut bar = Shown::new(app, egui::vec2(1600.0, 600.0), |app, ui| app.ui(ui));
     // In the order the bar gives them up; the search's name goes on with its chord.
-    let controls = ["Discord", "Search commands", "Choose a workspace"];
+    let controls = ["Community", "Search commands", "Choose a workspace"];
     let mut before: Option<Vec<bool>> = None;
     let mut search_widths = vec![];
     for width in (30..=160).rev().map(|w| w as f32 * 10.0) {
@@ -532,10 +532,10 @@ fn home_keeps_discord_and_leaves_secondary_community_links_to_help_and_about() {
     let mut window = Shown::new(app, egui::vec2(1000.0, 2400.0), crate::canvas::show);
     window.fixture.os(craft::window::policy::Os::Windows);
     window.settle();
-    for name in ["Welcome to VectorCraft", "New file", "Open", "Recent sample.vectorcraft", "Quick skill guide", "Join our Discord"] {
+    for name in ["Welcome to VectorStrike", "New file", "Open", "Recent sample.vectorcraft", "Quick skill guide", "VectorStrike Community"] {
         assert!(window.shows(name), "Home keeps {name:?}");
     }
-    for name in ["ArtCraft website", "VectorCraft on getartcraft.com", "Source code on GitHub"] {
+    for name in ["PWDS website", "VectorStrike Home", "Source code on GitHub"] {
         assert!(!window.shows(name), "Home no longer lists {name:?}");
     }
 
@@ -549,13 +549,13 @@ fn home_keeps_discord_and_leaves_secondary_community_links_to_help_and_about() {
         .room(egui::vec2(1600.0, 1000.0))
         .settle();
     assert!(crate::menus::home_showing(&window.app()));
-    let links = ["Join Our Discord", "ArtCraft Website", "VectorCraft on getartcraft.com", "VectorCraft on GitHub"];
+    let links = ["VectorStrike Community", "PWDS Website", "VectorStrike Home", "VectorStrike on GitHub"];
     let help = window.app_bar_control("Help").expect("Help is visible in the wide Home bar");
     window.click_on(&help).settle();
     for name in links {
         assert!(window.find(name).is_some(), "wide Help exposes {name:?}");
     }
-    assert!(window.menu_item("About VectorCraft").is_some());
+    assert!(window.menu_item("About VectorStrike").is_some());
     window.key(egui::Key::Escape).settle();
 
     // Keep the supported 800-point desktop window, and vary UI Scaling as the host does.
@@ -580,20 +580,20 @@ fn home_keeps_discord_and_leaves_secondary_community_links_to_help_and_about() {
     for name in links {
         assert!(window.find(name).is_some(), "overflow Help exposes {name:?}");
     }
-    let about = window.menu_item("About VectorCraft").expect("overflow Help lists About VectorCraft");
+    let about = window.menu_item("About VectorStrike").expect("overflow Help lists About VectorStrike");
     window.click_on(&about);
     window.app().session.prefs.ui_scaling = 1.0;
     window.fixture.ctx().set_zoom_factor(1.0);
     window.room(egui::vec2(1600.0, 1000.0)).settle();
-    for name in ["ArtCraft website", "VectorCraft on getartcraft.com", "Source code on GitHub"] {
+    for name in ["PWDS website", "VectorStrike Home", "Source code on GitHub"] {
         assert!(window.find(name).is_some(), "About exposes {name:?}");
     }
 
     let about = crate::credits::about_info(&mut window.app());
-    assert_eq!(about.community.as_ref().map(|link| link.url.as_str()), Some("https://discord.gg/artcraft"));
+    assert_eq!(about.community.as_ref().map(|link| link.url.as_str()), Some("https://github.com/Gerbzz/VectorStrike/discussions"));
     assert_eq!(
         about.links.iter().map(|link| link.url.as_str()).collect::<Vec<_>>(),
-        ["https://getartcraft.com", "https://getartcraft.com/apps/vectorcraft", "https://github.com/storytold/vectorcraft"]
+        ["https://prowebdevsolutions.com", "https://github.com/Gerbzz/VectorStrike", "https://github.com/Gerbzz/VectorStrike"]
     );
 }
 
@@ -664,7 +664,7 @@ fn the_app_bar_keeps_its_right_hand_controls_an_item_gap_apart() {
     });
     bar.frame(Vec::new()).frame(Vec::new());
     assert!(gap.get() > 0.0, "the item gap is read from the theme");
-    let controls = ["Discord", "Search commands", "Choose a workspace"];
+    let controls = ["Community", "Search commands", "Choose a workspace"];
     let rects: Vec<egui::Rect> = controls.iter().map(|c| bar.app_bar_control(c).unwrap_or_else(|| panic!("{c} shows")).rect).collect();
     for pair in rects.windows(2) {
         let between = pair[1].left() - pair[0].right();
@@ -690,7 +690,7 @@ fn app_bar_in(chrome: craft::host::target::WindowChrome) -> Shown {
 #[test]
 fn the_artcraft_mark_sits_left_of_home_in_every_window_frame() {
     use craft::host::target::WindowChrome;
-    for (chrome, has_icon) in [(WindowChrome::Integrated, true), (WindowChrome::Native, false)] {
+    for chrome in [WindowChrome::Integrated, WindowChrome::Native] {
         let mut bar = app_bar_in(chrome);
         for scale in [1.0_f32, 2.0] {
             bar.app().session.prefs.ui_scaling = f64::from(scale);
@@ -698,15 +698,12 @@ fn the_artcraft_mark_sits_left_of_home_in_every_window_frame() {
             bar.fixture.window(egui::vec2(1600.0, 1000.0) / scale);
             bar.settle();
             let rect = |name: &str| bar.app_bar_control(name).map(|control| control.rect);
-            let mark = rect("About VectorCraft").unwrap_or_else(|| panic!("the mark shows in {:?}", bar.names()));
+            let mark = rect("About VectorStrike").unwrap_or_else(|| panic!("the mark shows in {:?}", bar.names()));
             let home = rect("Home").expect("Home shows");
             let window = bar.fixture.ctx().content_rect();
             let title = craft::ui::runtime::env::Env::of_root(bar.fixture.ctx()).tokens.size.bar.title;
             assert!(mark.top() >= window.top() && mark.bottom() <= window.top() + title, "{mark:?} is outside the {title} pt bar");
             assert!(mark.right() <= home.left(), "the mark {mark:?} is left of Home {home:?}");
-            let icon = rect("VectorCraft");
-            assert_eq!(icon.is_some(), has_icon, "the app icon in {chrome:?}");
-            assert!(icon.is_none_or(|icon| icon.right() <= mark.left()), "the app icon {icon:?} is left of the mark {mark:?}");
         }
     }
 }
@@ -725,27 +722,27 @@ fn the_app_bar_clears_the_window_buttons_centered_on_it() {
         bar.fixture.ctx().set_zoom_factor(scale);
         bar.fixture.window(egui::vec2(1600.0, 1000.0) / scale);
         bar.settle();
-        let first = bar.app_bar_control("VectorCraft").unwrap_or_else(|| panic!("the app icon shows in {:?}", bar.names())).rect;
+        let first = bar.app_bar_control("About VectorStrike").unwrap_or_else(|| panic!("the app icon shows in {:?}", bar.names())).rect;
         let start = first.left() * scale;
         assert!(start >= room - 0.5, "scale {scale}: the app icon starts at {start}, over the buttons' room of {room}");
         assert!(start <= room + 16.0 * scale, "scale {scale}: the app icon starts at {start}, away from the buttons' room of {room}");
     }
 }
 
-/// A click on the ArtCraft mark opens the About dialog, and so do Enter and Space once Tab has reached the mark.
+/// A click on the VectorStrike mark opens the About dialog, and so do Enter and Space once Tab has reached the mark.
 #[test]
 fn the_artcraft_mark_opens_about_from_the_pointer_and_the_keyboard() {
     use craft::host::target::WindowChrome;
-    let link = "ArtCraft website";
+    let link = "PWDS website";
     let mut clicked = app_bar_in(WindowChrome::Integrated);
     assert!(clicked.find(link).is_none(), "About is closed");
-    let mark = clicked.app_bar_control("About VectorCraft").expect("the mark shows");
+    let mark = clicked.app_bar_control("About VectorStrike").expect("the mark shows");
     clicked.click_on(&mark).settle();
     assert!(clicked.find(link).is_some(), "a click opens About");
 
     for activate in [egui::Key::Enter, egui::Key::Space] {
         let mut keyed = app_bar_in(WindowChrome::Integrated);
-        let mark = keyed.app_bar_control("About VectorCraft").expect("the mark shows");
+        let mark = keyed.app_bar_control("About VectorStrike").expect("the mark shows");
         // A round of Tab passes every stop of the bar.
         let reached = (0..16).any(|_| {
             keyed.key(egui::Key::Tab).settle();

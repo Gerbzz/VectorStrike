@@ -83,7 +83,7 @@ pub fn about_info(app: &mut VectorcraftApp) -> AboutInfo {
             .built_with(built_with)
             .icon(crate::brand::image());
     if !discord.is_empty() {
-        info = info.community(AboutLink::new(tl!("Join our Discord"), discord));
+        info = info.community(AboutLink::new(tl!("VectorStrike Community"), discord));
     }
     info
 }
