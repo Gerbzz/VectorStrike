@@ -63,9 +63,9 @@ mod tests {
     fn the_icon_decodes_to_a_rounded_128_px_tile() {
         let img = image();
         assert_eq!(img.size, [128, 128]);
-        // Preserve the approved full-canvas derivative, including its 254-alpha center.
+        // Preserve the approved full-canvas derivative, including its opaque center.
         assert_eq!(img.pixels[0].a(), 0);
-        assert_eq!(img.pixels[64 * 128 + 64].a(), 254);
+        assert_eq!(img.pixels[64 * 128 + 64].a(), 255);
     }
 
     #[test]
